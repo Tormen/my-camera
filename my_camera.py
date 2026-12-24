@@ -1,0 +1,4050 @@
+"""my-camera: takes stills, films, and turns, zooms and focuses a camera that can.
+
+A camera is a section of the config that names two modules beside this one: `picture = <kind>` is
+picture_<kind>.py, where its picture comes from; `control = <kind>` is control_<kind>.py, what turns
+it. This module holds everything else, and knows no make, no model and no protocol."""
+
+from __future__ import annotations
+
+import array
+import collections
+import concurrent.futures
+import configparser
+import contextlib
+import dataclasses
+import datetime
+import fcntl
+import hashlib
+import importlib
+import io
+import itertools
+import json
+import os
+import pty
+import pwd
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import textwrap
+import threading
+import time
+import traceback
+import urllib.parse
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import FrameType, TracebackType
+from typing import Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
+
+SCRIPT_NAME: Final = "my-camera"
+SCRIPT_VERSION: Final = "v0.7"
+SCRIPT_COMMIT: Final = "4392d064ca"               # stamped at a release
+HERE: Final = Path(__file__).resolve().parent
+_launcher = ""                          # the file that was started (entry)
+_site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
+
+USAGE: Final = """\
+usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
+
+  list [<camera>]           each camera: there or not, what it can do, where it looks;
+                            one camera: its ranges and presets too
+  still [<camera>] [<preset>]
+                            one picture: <base>.jpg
+  film [<camera>] [<preset>] [--seconds N] [-- <command> [<arg>...]]
+                            a film with sound: <base>.mp4 -- N seconds, or as long as
+                            <command> runs on this terminal; one of the two is needed
+  live [<camera>] [<preset>]
+                            its picture in a window, until that is closed (q); nothing is kept
+                            -V: with its angles, and at each edge how far that is from its range;
+                            on this terminal the cursor keys turn it, 1 to 9 recall a preset,
+                            s and 1 to 9 save the view as one, asking for a label, q closes it
+  aim [<camera>] <preset>   turn to a preset
+  aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
+                            turn, zoom or focus; what is not named stays
+  save [<camera>] <preset>  keep where the camera looks now as <preset>; a new label gets
+                            the lowest free number
+
+  -Q  errors only   -V  more detail   -D  each command run, and FILE as its log
+  --create-config [FILE]    the default config, on stdout or into a new FILE
+  --run-tests [FILTER]      the tests
+  --version  -h
+
+<camera>: a [camera <name>] section of the config; none: [my-camera] default,
+or the only camera there is. <preset>: its number, or its label.
+<base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
+Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
+not tried on a real one yet.
+
+exit: 0 done, 1 failed, 2 wrong use, 130 Ctrl-C; film -- <command>: the command's,
+1 when the camera did not arrive and <command> was never started
+"""
+
+DEFAULT_CONFIG: Final = """\
+# my-camera's config, one section per camera. Read from the first of these that is there:
+#   $MY_CAMERA_CONFIG, --config FILE, the site's config directory, ~/.my-camera.conf,
+#   /etc/my-camera.conf, /usr/local/etc/my-camera.conf
+# In the site's directory my-camera.conf.GLOBAL is read before my-camera.conf, key by key.
+
+[my-camera]
+default = desk
+# films =                                 # empty: films/ in my-camera's state directory
+
+[camera desk]
+picture   = macos                         # a camera macOS lists (USB, built-in)
+device    = OBSBOT Tiny 3 StreamCamera    # the first whose name starts so, up to a ':'
+sound     = OBSBOT Tiny 3 Microphone      # empty: no sound
+size      = 1920x1080                     # empty: macOS picks
+framerate = 30
+rotate    = 90                            # clockwise: 90, 180, 270; empty: as it comes
+control   = uvc                           # turns it over USB; empty: it cannot turn
+usb       = 3564:ff02
+pan       =                               # for live -V, no limit: a range, and the edge of the picture a
+tilt      =                               # larger angle looks to: -80 to 80, right; empty: as it reports
+
+# A network camera; not tried on a real one yet.
+# [camera entrance]
+# picture    = rtsp                       # the stream of a network camera
+# url        = rtsp://192.0.2.20:554/livestream/11
+# login_file =                            # one line, user:password, chmod 600; empty: logins/entrance
+#                                         # in my-camera's state directory
+# control    = instar                     # turns INSTAR's 2K+ series (IN-8415); it keeps its own presets
+# web        = http://192.0.2.20
+"""
+
+
+# =========================================================================
+# what the rest of the tool knows of a camera: two interfaces, a module each
+# =========================================================================
+
+Axis = Literal["pan", "tilt", "zoom", "focus", "preset"]    # preset: one the camera itself keeps
+AXES: Final[tuple[Axis, ...]] = get_args(Axis)
+TYPED: Final[tuple[Axis, ...]] = ("pan", "tilt", "zoom", "focus")   # as <axis>=<n>; a preset is typed by its name
+Value = Union[float, str]       # a preset's number is a name, never near another one
+
+
+@dataclass(frozen=True)
+class Range:
+    """What an axis takes, in the camera's own unit."""
+    low: float
+    high: float
+    unit: str               # "" degrees over UVC, "%" of its range: printed, never converted
+    auto: bool = False      # it also takes "auto": the camera focuses by itself
+    to: str = ""            # the edge of the picture, turned, that a larger value looks to; "": not known
+
+
+OPPOSITE: Final = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}      # the picture's edges
+
+
+@dataclass(frozen=True)
+class Pose:
+    """Where a camera looks, or is to look. None: it has no such axis, cannot say, or stays as it is."""
+    pan: float | None = None
+    tilt: float | None = None
+    zoom: float | None = None
+    focus: float | Literal["auto"] | None = None
+    preset: str | None = None   # the camera's own: its number, "none" when it stands at none
+
+    def values(self) -> dict[Axis, Value]:
+        """The axes that say something, in AXES' order."""
+        said: dict[Axis, Value | None] = {"pan": self.pan, "tilt": self.tilt, "zoom": self.zoom, "focus": self.focus,
+                                          "preset": self.preset}
+        return {axis: value for axis, value in said.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class FilmJob:
+    """How ffmpeg gets a camera's picture."""
+    input_args: tuple[str, ...]         # ffmpeg's arguments up to and including -i
+    stdin: str | None                   # what ffmpeg reads there: an address with its login
+    secrets: tuple[str, ...]            # taken out of all ffmpeg says, as written and percent-encoded
+    app: bool                           # macOS wants it run by MyCamera.app
+    clock: Literal["uptime", "none"]    # what the `start:` in ffmpeg's log means
+
+
+@dataclass(frozen=True)
+class About:
+    """What the config says of a picture, camera there or not."""
+    source: str                         # the device's name, or the address
+    size: tuple[int, int] | None        # as the camera sends it, not yet turned; None: it picks
+    framerate: str                      # "": it picks
+
+
+class Picture(Protocol):
+    def about(self) -> About: ...
+    def absent(self) -> str | None:
+        """Why it is not there, further lines being hints; None: it is there."""
+        ...
+    def job(self) -> FilmJob: ...
+
+
+class Control(Protocol):
+    def ranges(self) -> dict[Axis, Range]:
+        """What this camera can do, asked of the camera."""
+        ...
+    def pose(self) -> Pose:
+        """Where it looks now, read from the camera."""
+        ...
+    def move(self, to: Pose) -> None:
+        """Sends it; None axes stay as they are. It may return before the camera has arrived."""
+        ...
+    def correct(self, to: Pose) -> None:
+        """Brings it nearer to TO once it stands still elsewhere, in the best way this camera has: `move`
+        again, when there is no other. It may take a few calls."""
+        ...
+    def others(self) -> str:
+        """Who else may turn this camera, for the reader of a warning."""
+        ...
+    def presets(self) -> Presets | None:
+        """Those the camera keeps itself, when they can be set from here; None: my-camera keeps them."""
+        ...
+
+
+class PictureModule(Protocol):
+    """picture_<kind>.py"""
+    def make(self, section: Section) -> Picture: ...
+
+
+class ControlModule(Protocol):
+    """control_<kind>.py; NEEDS, when it has one: the packages it imports, by pip's names."""
+    def make(self, section: Section) -> Control: ...
+
+
+# =========================================================================
+# errors and output
+# =========================================================================
+
+WIDTH: Final = 100
+
+
+class Err(Exception):
+    """The tool's one failure: a 3-digit code that finds its source line, and hints for the reader."""
+
+    def __init__(self, code: str, text: str, rc: int = 1, *hints: str) -> None:
+        super().__init__(text)
+        self.code = code
+        self.text = text
+        self.rc = rc
+        self.hints = hints
+
+
+def wrapped(line: str) -> str:
+    """LINE in pieces of WIDTH characters, broken at spaces only: a path stays whole."""
+    if len(line) <= WIDTH:
+        return line
+    start = re.match(r" *([->] )?", line)
+    indent = start.end() if start and start.group(1) else len(line) - len(line.lstrip(" ")) + 2
+    return textwrap.fill(line, WIDTH, subsequent_indent=" " * indent, break_long_words=False, break_on_hyphens=False)
+
+
+class Out:
+    """All that is printed. A log file gets every line, whatever the terminal is spared."""
+
+    def __init__(self) -> None:
+        self.quiet = self.verbose = self.debug = False
+        self.log: Path | None = None
+        self.phase = "before anything was done"     # what a Ctrl-C interrupts, and what it leaves
+
+    def _put(self, text: str, stream: TextIO, shown: bool) -> None:
+        if self.log:
+            stamp = datetime.datetime.now().isoformat(" ", "milliseconds")
+            with self.log.open("a", encoding="utf-8") as f:
+                f.writelines(f"{stamp} {line}\n" for line in text.split("\n"))
+        if shown:
+            print(text, file=stream, flush=True)
+
+    def say(self, line: str) -> None:
+        self._put(wrapped(line), sys.stdout, not self.quiet)
+
+    def part(self, text: str) -> None:
+        """A piece of a line, as a question and its answer grow: for the screen only."""
+        print(text, end="", flush=True)
+
+    def table(self, rows: Sequence[Sequence[str]]) -> None:
+        widths = [max(map(len, column)) + 2 for column in zip(*rows)]
+        for row in rows:
+            self._put("".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip(), sys.stdout,
+                      not self.quiet)
+
+    def detail(self, line: str) -> None:
+        self._put(wrapped(f"    > {line}"), sys.stdout, self.verbose)
+
+    def note(self, line: str) -> None:
+        """Something the tool does for itself: on stderr, no part of the result."""
+        self._put(wrapped(line), sys.stderr, not self.quiet)
+
+    def command(self, argv: Sequence[str], why: str) -> None:
+        """-D: the command about to run, as it could be typed, and why it runs."""
+        self._put(f" >>> {shlex.join(argv)}\n{wrapped(f'    > {why}')}", sys.stderr, self.debug)
+
+    def heard(self, asked: str, said: str) -> None:
+        """-D: what was asked of a camera over the network, and what it said."""
+        self._put(f" ~~~ {asked}\n{wrapped(f'   ~ {said}')}", sys.stderr, self.debug)
+
+    def trouble(self, line: str, hints: Iterable[str]) -> None:
+        """An ERROR or a WARNING: always shown."""
+        self._put("\n".join(wrapped(x) for x in (line, *(f"  - {hint}" for hint in hints))), sys.stderr, True)
+
+    def warn(self, text: str, *hints: str) -> None:
+        self.trouble(f"WARNING: {text}", hints)
+
+
+OUT: Final = Out()
+
+
+# =========================================================================
+# small helpers
+# =========================================================================
+
+def program(name: str) -> str:
+    """The path of the program NAME, as this PATH finds it."""
+    found = shutil.which(name)
+    if found is None:
+        raise Err("001", f"{name} is not on the PATH", 1, f"PATH: {os.environ.get('PATH', '')}",
+                  "ffmpeg and ffplay: brew install ffmpeg; open and codesign are macOS's own, in /usr/bin")
+    return found
+
+
+def run_tool(argv: Sequence[str], why: str) -> subprocess.CompletedProcess[str]:
+    """ARGV run to its end, its output kept: a question to another program, answered in seconds."""
+    OUT.command(argv, why)
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                              timeout=60, check=False)
+    except subprocess.TimeoutExpired as e:
+        raise Err("002", f"{Path(argv[0]).name} did not end in 60 s", 1, shlex.join(argv)) from e
+
+
+def write_atomic(file: Path, content: str, mode: int) -> None:
+    """FILE as CONTENT at MODE by temp file + rename: an interrupt leaves the old file or the new one."""
+    temp = file.with_name(f"{file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temp.write_text(content, encoding="utf-8")
+        temp.chmod(mode)
+        temp.replace(file)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def user() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def modules() -> list[Path]:
+    """The files of this tool beside its launcher."""
+    return sorted([HERE / "my_camera.py", *HERE.glob("live_*.py"), *HERE.glob("picture_*.py"), *HERE.glob("control_*.py")])
+
+
+def version_line() -> str:
+    """The version, and 12 hex digits over the launcher and every module: all of them run."""
+    digest = hashlib.sha256()
+    for file in (Path(_launcher), *modules()):
+        data = file.read_bytes()
+        digest.update(len(data).to_bytes(8, "big") + data)
+    build = digest.hexdigest()[:12]
+    stamp = f"commit {SCRIPT_COMMIT}, build {build}" if SCRIPT_COMMIT else f"build {build}, unstamped"
+    return f"{SCRIPT_NAME} {SCRIPT_VERSION} ({stamp})"
+
+
+# =========================================================================
+# the site, the state directory
+# =========================================================================
+
+@dataclass(frozen=True)
+class Site:
+    """The site's values for every tool; without a site file the neutral ones."""
+    data_base_dir: str = "/var/db"
+    log_base_dir: str = "/var/log"
+    config_search_dir: str = ""
+    config_offer_dir: str = ""
+    config_offer_note: str = ""
+
+    def state(self) -> Path:
+        """Where films and presets are: this user's own."""
+        return Path(self.data_base_dir) / user() / SCRIPT_NAME
+
+
+def read_site() -> Site:
+    """The site file: plain KEY="value" lines, parsed and never run. Not there: the neutral values.
+    There but unreadable, a link to nothing included: an error, as the neutral values would keep this
+    user's films apart from where the site has them."""
+    try:
+        text = _site_conf.read_text(encoding="utf-8")
+    except FileNotFoundError as e:
+        if os.path.lexists(_site_conf):
+            raise Err("003", f"cannot read {_site_conf} (a link to nothing): the site's directories") from e
+        return Site()
+    except OSError as e:
+        raise Err("004", f"cannot read {_site_conf} ({e.strerror}): the site's directories") from e
+    names: dict[str, str] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        m = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"', line.strip())
+        if m is None:
+            raise Err("005", f'{_site_conf}:{n}: not a plain KEY="value" line')
+        names[m.group(1)] = m.group(2)
+    return Site(data_base_dir=names.get("DATA_BASE_DIR") or Site.data_base_dir,
+                log_base_dir=names.get("LOG_BASE_DIR") or Site.log_base_dir,
+                config_search_dir=names.get("CONFIG_SEARCH_DIR", ""),
+                config_offer_dir=names.get("CONFIG_OFFER_DIR", ""),
+                config_offer_note=names.get("CONFIG_OFFER_NOTE", ""))
+
+
+def make_state(site: Site) -> Path:
+    """The state directory, made when it is missing: readable by its user only."""
+    state = site.state()
+    if not state.is_dir():
+        try:
+            state.mkdir(mode=0o700)
+        except OSError as e:
+            raise Err("006", f"cannot make {state} ({e.strerror}): films and presets are kept there", 1,
+                      f"as root: install -d -m 700 -o {user()} {state.parent}") from e
+    return state
+
+
+# =========================================================================
+# the config: its cameras
+# =========================================================================
+
+NAME: Final = re.compile(r"\w[\w.-]*")
+TRANSPOSE: Final[dict[str, tuple[str, ...]]] = {     # [camera] rotate, clockwise -> ffmpeg's arguments
+    "": (), "90": ("-vf", "transpose=1"), "180": ("-vf", "hflip,vflip"), "270": ("-vf", "transpose=2")}
+
+
+@dataclass(frozen=True)
+class Login:
+    """Where the login of a network camera is: a file of one line, user:password, for its user's eyes only."""
+    camera: str
+    file: Path
+
+    def read(self) -> tuple[str, str]:
+        """The user and the password. Read when it is needed: a camera without one stops no other."""
+        try:
+            with self.file.open(encoding="utf-8") as f:
+                mode, text = os.fstat(f.fileno()).st_mode, f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise Err("087", f"{self.camera}: cannot read its login, {self.file}: "
+                             f"{e.strerror if isinstance(e, OSError) else 'it is no text'}", 1,
+                      "one line in it, user:password. Write it in an editor, never on a command line:",
+                      f"mkdir -p -m 700 {self.file.parent}", f"(umask 077; ${{EDITOR:-vi}} {self.file})") from e
+        if mode & 0o077:
+            raise Err("088", f"{self.camera}: others can read its login", 1, f"chmod 600 {self.file}")
+        user_name, colon, password = text.rstrip("\r\n").partition(":")
+        if not user_name or not colon or not password or "\n" in password:
+            raise Err("089", f"{self.camera}: its login is not one line user:password", 1, f"in {self.file}")
+        return user_name, password
+
+
+@dataclass(frozen=True)
+class Section:
+    """One [camera <name>] section of the config."""
+    camera: str
+    values: Mapping[str, str]
+    state: Path                 # the state directory, where what is kept for a camera has its place
+    asked: set[str] = field(default_factory=set[str])
+
+    def get(self, key: str) -> str:
+        """KEY's value, "" when it is empty or not there."""
+        self.asked.add(key)
+        return self.values.get(key, "").strip()
+
+    def bad(self, code: str, key: str, want: str) -> Err:
+        """The error for a value of KEY that is not what is wanted."""
+        value = re.sub("//.*@", "//***@", self.get(key))        # a login typed into an address
+        return Err(code, f"[camera {self.camera}] {f'{key} = {value}: it takes' if value else f'needs {key} ='} {want}", 2)
+
+    def login(self) -> Login:
+        """The camera's login, in the file login_file names, else in logins/<camera>."""
+        return Login(self.camera, Path(self.get("login_file") or self.state / "logins" / self.camera).expanduser())
+
+
+@dataclass(frozen=True)
+class Camera:
+    name: str
+    rotate: str                 # a key of TRANSPOSE
+    kind: str                   # its picture's
+    picture: Picture
+    control: Control | None     # None: it cannot turn
+    needs: tuple[str, ...]      # the packages its modules import
+    presets: Presets
+    bounds: Mapping[Axis, Range] = field(default_factory=dict[Axis, Range])     # what `live -V` measures it by
+
+    def ranges(self) -> dict[Axis, Range]:
+        """What it can do, asked of the camera."""
+        return self.control.ranges() if self.control else {}
+
+    def shown_ranges(self) -> dict[Axis, Range]:
+        """What `live -V` measures it by: the config's where it names one, in the camera's own unit."""
+        return {axis: dataclasses.replace(self.bounds.get(axis, can), unit=can.unit) for axis, can in self.ranges().items()}
+
+    def size(self) -> str:
+        """The size of its pictures as the config has it, turned; "": the camera picks."""
+        size = self.picture.about().size
+        if size is None:
+            return ""
+        width, height = reversed(size) if self.rotate in ("90", "270") else size
+        return f"{width}x{height}"
+
+
+@dataclass(frozen=True)
+class Config:
+    files: tuple[str, ...]
+    cameras: tuple[Camera, ...]
+    default: Camera | None      # the one meant when none is named
+    films: Path | None          # None: films/ in the state directory
+
+    def camera(self, name: str) -> Camera | None:
+        return next((c for c in self.cameras if c.name.lower() == name.lower()), None)
+
+    def names(self) -> str:
+        return f"cameras: {', '.join(c.name for c in self.cameras)}"
+
+
+def config_search_paths(site: Site) -> list[Path]:
+    """Where the config is looked for after $MY_CAMERA_CONFIG and --config; the first one there wins."""
+    farm = [Path(site.config_search_dir) / f"{SCRIPT_NAME}{ext}" for ext in (".conf", "")]
+    return [*(farm if site.config_search_dir else []), Path.home() / f".{SCRIPT_NAME}.conf",
+            Path(f"/etc/{SCRIPT_NAME}.conf"), Path(f"/usr/local/etc/{SCRIPT_NAME}.conf")]
+
+
+def site_layers(folder: str) -> list[Path]:
+    """The config files in the site's config directory, the common one first: told apart by the tree a
+    link there leads into, as either may be linked under the plain name."""
+    common = own = None
+    for name in (f"{SCRIPT_NAME}.conf.GLOBAL", f"{SCRIPT_NAME}.GLOBAL", f"{SCRIPT_NAME}.conf", SCRIPT_NAME):
+        file = Path(folder) / name
+        if not os.path.lexists(file):
+            continue
+        if name.endswith(".GLOBAL") or file.is_symlink() and "/global/" in os.readlink(file):
+            common = common or file
+        else:
+            own = own or file
+    return [file for file in (common, own) if file]
+
+
+def no_config(site: Site) -> Err:
+    """Says where a config can be written: only places that are searched, the most common one first."""
+    offer: list[tuple[Path, str]] = []
+    if site.config_search_dir and site.config_offer_dir not in ("", site.config_search_dir):
+        offer.append((Path(site.config_offer_dir) / f"{SCRIPT_NAME}.conf", site.config_offer_note))
+    searched = config_search_paths(site)
+    offer += [(p, "") for p in (Path(f"/etc/{SCRIPT_NAME}.conf"), Path.home() / f".{SCRIPT_NAME}.conf")
+              if p in searched]
+    return Err("007", "no config: which cameras there are is yours to say. Write one, most common place first:", 1,
+               *(f"{SCRIPT_NAME} --create-config > {p}" + (f"   ({note})" if note else "") for p, note in offer))
+
+
+def config_files(site: Site, named: str) -> list[Path]:
+    """The config file or files in effect: $MY_CAMERA_CONFIG, else NAMED (--config), else the search."""
+    for source, file in (("$MY_CAMERA_CONFIG", os.environ.get("MY_CAMERA_CONFIG", "")), ("--config", named)):
+        if file:
+            if not os.path.lexists(file):
+                raise Err("008", f"{source}: there is no {file}", 2)
+            return [Path(file)]
+    layers = site_layers(site.config_search_dir) if site.config_search_dir else []
+    found = layers or [p for p in config_search_paths(site) if os.path.lexists(p)][:1]
+    if not found:
+        raise no_config(site)
+    return found
+
+
+def read_config(files: Sequence[Path], state: Path) -> Config:
+    """The cameras FILES describe, read in this order, key by key: a later file's value wins. What is kept for them
+    is below STATE."""
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",), default_section="")
+    for file in files:
+        try:
+            parser.read_string(file.read_text(encoding="utf-8"), os.fspath(file))
+        except (OSError, UnicodeDecodeError) as e:
+            raise Err("010", f"cannot read the config {file}: {e}") from e
+        except configparser.Error as e:
+            raise Err("011", " ".join(str(e).split()), 2) from e
+    own: dict[str, str] = {}
+    found: list[Camera] = []
+    for title in parser.sections():
+        kind, _, name = title.partition(" ")
+        if title == SCRIPT_NAME:
+            own = dict(parser[title])
+        elif kind == "camera" and NAME.fullmatch(name.strip()):
+            found.append(make_camera(Section(name.strip(), parser[title], state)))
+            if [c.name.lower() for c in found].count(found[-1].name.lower()) > 1:
+                raise Err("071", f"[{title}]: there is a camera of this name; case makes no other", 2)
+        else:
+            raise Err("013", f"[{title}]: a section is [{SCRIPT_NAME}] or [camera <name>]", 2,
+                      f"in {', '.join(map(str, files))}", "a name: letters, digits, _ . -")
+    if odd := sorted(own.keys() - {"default", "films"}):
+        raise Err("014", f"[{SCRIPT_NAME}] {odd[0]}: no such key; there are default and films", 2)
+    if not found:
+        raise Err("015", f"no [camera <name>] section in {', '.join(map(str, files))}", 2,
+                  f"{SCRIPT_NAME} --create-config shows one")
+    films = Path(own["films"]).expanduser() if own.get("films") else None
+    if films and not films.is_absolute():
+        raise Err("072", f"[{SCRIPT_NAME}] films = {films}: a whole path, from / or ~", 2)
+    config = Config(tuple(map(str, files)), tuple(found), found[0] if len(found) == 1 else None, films)
+    if name := own.get("default", ""):
+        config = dataclasses.replace(config, default=config.camera(name))
+        if config.default is None:
+            raise Err("016", f"[{SCRIPT_NAME}] default = {name}: no such camera", 2, config.names())
+    return config
+
+
+def make_camera(section: Section) -> Camera:
+    """The camera SECTION describes, its two modules found by their kinds."""
+    rotate = section.get("rotate")
+    if rotate not in TRANSPOSE:
+        raise section.bad("017", "rotate", "90, 180 or 270, clockwise, or nothing")
+    picture = cast(PictureModule, module_of("picture", section))
+    turns = cast(ControlModule, module_of("control", section)) if section.get("control") else None
+    needs = tuple(itertools.chain.from_iterable(getattr(m, "NEEDS", ()) for m in (picture, turns)))
+    control = turns.make(section) if turns else None
+    presets = control.presets() if control else None
+    camera = Camera(section.camera, rotate, section.get("picture"), picture.make(section), control, needs,
+                    presets or OwnPresets(section.state / "presets" / section.camera), bounds_of(section) if control else {})
+    if odd := sorted(section.values.keys() - section.asked):
+        raise Err("019", f"[camera {section.camera}] {odd[0]}: no such key for this kind of camera", 2,
+                  f"it takes {', '.join(sorted(section.asked))}")
+    return camera
+
+
+def bounds_of(section: Section) -> dict[Axis, Range]:
+    """The range `live -V` measures SECTION's camera by: its keys pan and tilt."""
+    found: dict[Axis, Range] = {}
+    for axis in ("pan", "tilt"):
+        if text := section.get(axis):
+            said = re.fullmatch(rf"(-?\d+) to (-?\d+)(?:, *({'|'.join(OPPOSITE)}))?", text)
+            if not said or int(said[1]) >= int(said[2]):
+                raise section.bad("077", axis, f"<low> to <high>, and an edge: -80 to 80, right ({', '.join(OPPOSITE)})")
+            found[axis] = Range(int(said[1]), int(said[2]), "", to=said[3] or "")
+    return found
+
+
+def module_of(role: Literal["picture", "control"], section: Section) -> object:
+    """The module <ROLE>_<kind>.py of the kind SECTION names for ROLE."""
+    kinds = [file.stem[len(role) + 1:] for file in modules() if file.stem.startswith(f"{role}_")]
+    kind = section.get(role)
+    if kind not in kinds:
+        raise section.bad("020", role, f"a kind of {role} there is: {', '.join(kinds)}")
+    return importlib.import_module(f"{role}_{kind}")
+
+
+# =========================================================================
+# the tool's own python environment, for the packages a camera's modules import
+# =========================================================================
+
+def enter_venv(needs: Sequence[str]) -> None:
+    """Runs this command line again inside the tool's own python environment when a camera NEEDS
+    packages. It is made on first use, and again when a package or its python is missing: what was
+    installed is written down last, so an interrupted setup is done over."""
+    venv = Path.home() / ".python.venv" / SCRIPT_NAME
+    if not needs or Path(sys.prefix).resolve() == venv.resolve():
+        return
+    python, installed = venv / "bin" / "python", venv / "installed"
+    wanted = "\n".join(sorted(set(needs))) + "\n"
+    if not (os.access(python, os.X_OK) and installed.is_file() and installed.read_text() == wanted):
+        OUT.phase = f"while setting up {venv}: the next run does it over"
+        OUT.note(f"  setting up {venv}, once ({', '.join(needs)}: some camera of the config needs it)")
+        for argv, why in (([sys.executable, "-m", "venv", "--clear", os.fspath(venv)], "a python of its own"),
+                          ([os.fspath(python), "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+                            *needs], "the packages the cameras' modules import")):
+            OUT.command(argv, why)
+            r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                raise Err("035", f"cannot set up {venv} [{r.returncode}]", 1, shlex.join(argv),
+                          *(r.stderr or r.stdout).strip().splitlines()[-2:])
+        write_atomic(installed, wanted, 0o644)
+    os.execv(python, [os.fspath(python), "-I", _launcher, *sys.argv[1:]])
+
+
+# =========================================================================
+# poses: in words, in numbers, as presets
+# =========================================================================
+
+NEAR: Final = 1     # two readings this close are the same place: the Tiny 3 stops 1 degree off
+
+
+def number(value: Value) -> str:
+    return value if isinstance(value, str) else f"{round(value, 1) + 0:g}"      # + 0: never "-0"
+
+
+def pose_text(pose: Pose, ranges: Mapping[Axis, Range]) -> str:
+    """POSE as it is printed everywhere, each number with the unit RANGES gives its axis."""
+    units = {axis: f" {r.unit}" for axis, r in ranges.items() if r.unit}
+    return " ".join(f"{axis} {number(value)}{units.get(axis, '')}"
+                    for axis, value in pose.values().items()) or "it does not say"
+
+
+def pose_from(values: Mapping[str, object]) -> Pose:
+    """The pose of VALUES, a number per axis or focus "auto"; ValueError names what is neither."""
+    numbers: dict[str, float] = {}
+    for axis, value in values.items():
+        if axis not in TYPED:
+            raise ValueError(f"there is no {axis}, there is {', '.join(TYPED)}")
+        if (axis, value) == ("focus", "auto"):
+            continue
+        if not re.fullmatch(r"-?\d+(\.\d+)?", str(value)):
+            raise ValueError(f"{axis}={value}: {axis} takes a number" + (" or auto" if axis == "focus" else ""))
+        numbers[axis] = float(str(value))
+    return Pose(numbers.get("pan"), numbers.get("tilt"), numbers.get("zoom"),
+                "auto" if values.get("focus") == "auto" else numbers.get("focus"))
+
+
+def apart(a: Pose, b: Pose) -> list[Axis]:
+    """The axes on which A and B are in different places; one that either does not say is none."""
+    ours, theirs = a.values(), b.values()
+    far: list[Axis] = []
+    for axis in AXES:
+        if axis in ours and axis in theirs:
+            x, y = ours[axis], theirs[axis]
+            if x != y and (isinstance(x, str) or isinstance(y, str) or abs(x - y) > NEAR):
+                far.append(axis)
+    return far
+
+
+def only(pose: Pose, axes: Iterable[Axis]) -> Pose:
+    """POSE on AXES alone."""
+    return dataclasses.replace(pose, **{axis: None for axis in set(AXES) - set(axes)})
+
+
+def view_text(pose: Pose, ranges: Mapping[Axis, Range]) -> str:
+    """Where POSE looks, whatever preset that is; "": it says only which preset."""
+    return pose_text(view, ranges) if (view := only(pose, TYPED)).values() else ""
+
+
+def look_text(pose: Pose, ranges: Mapping[Axis, Range]) -> str:
+    """Where a camera looks, for `list`: with the preset, when it says that it stands at one."""
+    at = f" (preset {pose.preset})" if pose.preset not in (None, "none") else ""
+    return pose_text(only(pose, TYPED), ranges) + at
+
+
+@dataclass(frozen=True)
+class Preset:
+    """A view kept under a number, with a label or without one ("")."""
+    number: int
+    label: str
+    pose: Pose                  # what turns the camera to it: its angles, or the preset the camera keeps
+
+    def __str__(self) -> str:
+        return f"{self.number} {self.label}".rstrip()
+
+
+class Presets(Protocol):
+    """One camera's presets, whoever keeps them."""
+    KEPT: str = ""              # where, for the reader of `list`; "": by my-camera
+    ROOM: range | None = None   # the numbers there are; None: any
+
+    def all(self) -> list[Preset]:
+        """By their numbers."""
+        ...
+
+    def save(self, preset: Preset) -> None:
+        """Keeps where the camera looks now, PRESET's pose, in place of the one that has its number."""
+        ...
+
+    def get(self, name: str) -> Preset | None:
+        """The preset whose number NAME is, else whose label, however its case is typed: a camera's own page
+        takes a number for a label too."""
+        there = self.all() if name else []
+        return next((p for said in ([str(p.number) for p in there], [p.label.lower() for p in there])
+                     for p, called in zip(there, said) if called == name.lower()), None)
+
+    def free(self) -> int:
+        """The lowest number none has."""
+        taken = {preset.number for preset in self.all()}
+        return next(number for number in itertools.count(1) if number not in taken)
+
+    def names(self) -> str:
+        """Them all, for a hint: a camera that does not say them is no second error."""
+        try:
+            return ", ".join(map(str, self.all())) or "none"
+        except Err:
+            return "not known"
+
+
+@dataclass(frozen=True)
+class OwnPresets(Presets):
+    """Those my-camera keeps itself: a file each, so that saving one never touches another."""
+    folder: Path
+
+    def all(self) -> list[Preset]:
+        found: list[Preset] = []
+        for file in sorted(self.folder.iterdir()) if self.folder.is_dir() else []:
+            if file.suffix == ".json":
+                try:
+                    values = cast("dict[str, object]", json.loads(file.read_text()))
+                    found.append(Preset(int(file.stem), str(values.pop("label")), pose_from(values)))
+                except (ValueError, AttributeError, KeyError, TypeError) as e:
+                    raise Err("036", f"{file} is no preset: {e}", 1, "save it again, or remove it") from e
+        return sorted(found, key=lambda preset: preset.number)
+
+    def save(self, preset: Preset) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        write_atomic(self.folder / f"{preset.number}.json",
+                     json.dumps({"label": preset.label, **preset.pose.values()}) + "\n", 0o600)
+
+
+# =========================================================================
+# turning: settle, arrive
+# =========================================================================
+
+POLL: Final = 0.2               # seconds between two readings
+STILL_FOR: Final = 1.0          # this long the same reading: it stands still
+SETTLE_LIMIT: Final = 10.0      # a camera nobody told to turn, before it is filmed all the same
+ARRIVE_LIMIT: Final = 30.0      # at 4 s for 50 degrees the Tiny 3 takes 21 s for all its 260
+CORRECTIONS: Final = 5          # one in eight of its turns stopped short; past tilt -59 it takes 2 or 3
+
+
+class Clock(Protocol):
+    def monotonic(self) -> float: ...
+    def sleep(self, seconds: float, /) -> None: ...
+
+
+@dataclass(frozen=True)
+class Look:
+    """Where a camera was last seen to look."""
+    pose: Pose
+    still: bool         # it had not moved for STILL_FOR
+    took: float         # seconds from the start until it looked there
+
+
+def settle(control: Control, limit: float, clock: Clock = time) -> Look:
+    """Reads where CONTROL looks until that stays the same for STILL_FOR, for LIMIT seconds at most."""
+    start = since = clock.monotonic()
+    pose = control.pose()
+    while True:
+        now = clock.monotonic()
+        if now - since >= STILL_FOR or now - start >= limit:
+            return Look(pose, now - since >= STILL_FOR, since - start)
+        clock.sleep(POLL)
+        seen = control.pose()
+        if seen != pose:
+            pose, since = seen, clock.monotonic()
+
+
+def arrive(control: Control, to: Pose, clock: Clock = time) -> Look:
+    """Turns CONTROL to TO and says where it came to rest. An axis that is there already is told nothing,
+    one that is not read back once; standing still elsewhere it is corrected, CORRECTIONS times.
+    ARRIVE_LIMIT holds for all of it."""
+    start = clock.monotonic()
+    here = control.pose()
+    away: list[Axis] = [*(axis for axis in to.values() if axis not in here.values()), *apart(here, to)]
+    if away:
+        control.move(only(to, away))
+    corrections = 0
+    while True:
+        sent = clock.monotonic() - start
+        look = settle(control, ARRIVE_LIMIT - sent, clock)
+        look = dataclasses.replace(look, took=sent + look.took)
+        far = apart(look.pose, to)
+        if not look.still or not far or corrections == CORRECTIONS:
+            return look
+        control.correct(only(to, far))
+        corrections += 1
+
+
+def check_aim(camera: Camera, to: Pose, preset: str) -> Control:
+    """What turns CAMERA, once it is known to be able to look at TO: asked of the camera. A PRESET is a view
+    it had, so its motor gets there, also past the end it reports: the Tiny 3 says -90 and goes on."""
+    if camera.control is None:
+        raise Err("037", f"{camera.name} cannot turn", 2, f"[camera {camera.name}] control names nothing that turns it")
+    can = camera.ranges()
+    for axis, value in only(to, TYPED).values().items():
+        if axis not in can:
+            raise Err("021", f"{camera.name} cannot {axis} [it reports: {' '.join(can) or 'nothing to set'}]", 2)
+        if isinstance(value, str):                      # auto
+            if not can[axis].auto:
+                raise Err("038", f"{camera.name} cannot focus by itself [as it reports]", 2)
+        elif not preset and not can[axis].low <= value <= can[axis].high:
+            raise Err("022", f"{camera.name}: {axis} {number(value)} is outside {range_text(can[axis])} [as it reports]", 2)
+    return camera.control
+
+
+def check_label(config: Config, presets: Presets, number: int, label: str) -> None:
+    """The preset NUMBER can have LABEL: whoever types that then means it, and nothing else."""
+    if not label:
+        return
+    if not NAME.fullmatch(label) or label.isdecimal():
+        raise Err("056", f"save: {label}: a preset is a number from 1 on, or a label of letters, digits, _ . -, not of "
+                         "digits alone", 2)
+    if config.camera(label):
+        raise Err("059", f"save: {label} is a camera: a preset takes another label", 2, config.names())
+    if (other := presets.get(label)) and other.number != number:
+        raise Err("079", f"save: {label} is the label of preset {other.number}: nothing was saved", 2,
+                  f"presets: {presets.names()}")
+
+
+def save_view(camera: Camera, control: Control, number: int, label: str, clock: Clock = time) -> None:
+    """Keeps where CAMERA looks once it stands still as the preset NUMBER with LABEL, and says so."""
+    OUT.phase, can, room = f"while {camera.name} came to rest: nothing was saved", camera.ranges(), camera.presets.ROOM
+    if room and number not in room:
+        raise Err("090", f"{camera.name} keeps presets {room[0]} to {room[-1]} only: nothing was saved", 2,
+                  f"it has {camera.presets.names()}", "save over one of them by its number")
+    look = settle(control, SETTLE_LIMIT, clock)
+    if not look.still:
+        raise Err("074", f"{camera.name} still turns after {SETTLE_LIMIT:.0f} s: nothing was saved", 1, control.others())
+    if not look.pose.values():
+        raise Err("058", f"{camera.name} cannot say where it looks: there is nothing to save")
+    was, now = camera.presets.get(str(number)), Preset(number, label, look.pose)
+    camera.presets.save(now)
+    before = ": ".join(filter(None, (was.label, view_text(was.pose, can)))) or "without a label" if was else ""
+    OUT.say(f"  {camera.name}: preset {now} = {view_text(now.pose, can)}" + (f" (was: {before})" if was else ""))
+
+
+def range_text(r: Range) -> str:
+    return f"{number(r.low)} to {number(r.high)}" + (f" {r.unit}" if r.unit else "") + (" or auto" if r.auto else "")
+
+
+def turn(camera: Camera, control: Control, to: Pose, preset: str, *undone: str, clock: Clock = time) -> Pose:
+    """Turns CAMERA to TO by what check_aim gave, saying so once it is there: where it then looks.
+    Not there: the error, with what stays UNDONE."""
+    can = camera.ranges()
+    OUT.phase = f"while {camera.name} was turning: it goes on to {pose_text(to, can)}"
+    look = arrive(control, to, clock)
+    off = apart(look.pose, to)
+    if off or not look.still:
+        off = off or list(to.values())
+        raise Err("018", f"{camera.name} did not arrive: wanted {pose_text(only(to, off), can)}, "
+                         f"{'it stands at' if look.still else 'it still moves, at'} "
+                         f"{pose_text(only(look.pose, off), can)}", 1, *undone, control.others(),
+                  *(["or two of its presets hold the same view: it names only one of them"] if "preset" in off else []))
+    read = look.pose.values()
+    back = ", ".join(("preset " if axis == "preset" else "") + number(read[axis]) for axis in to.values() if axis in read)
+    unread = " ".join(axis for axis in to.values() if axis not in read)
+    said = [*([f"read back: {back}"] if back else []), *([f"{unread} not read back"] if unread else []),
+            f"{look.took:.1f} s"]
+    OUT.say(f"  {camera.name}: {view_text(to, can) or view_text(look.pose, can)}" + (f" (preset {preset})" if preset else "")
+            + f" [{'; '.join(said)}]")
+    return look.pose
+
+
+def steady(camera: Camera) -> Pose:
+    """Where CAMERA looks once it stands still: some turn when their picture opens. It is filmed all the
+    same when that is not known, or it still turns after SETTLE_LIMIT: a WARNING says so."""
+    OUT.phase = f"while {camera.name} came to rest: nothing was taken"
+    try:
+        if camera.control is None or not camera.control.ranges():
+            return Pose()
+        look = settle(camera.control, SETTLE_LIMIT)
+    except Err as e:
+        OUT.warn(f"{camera.name}: where it looks is not known: {e.text}", *e.hints)
+        return Pose()
+    if not look.still:
+        OUT.warn(f"{camera.name} still turns after {SETTLE_LIMIT:.0f} s: taken all the same", camera.control.others())
+    return look.pose
+
+
+def say_turned(camera: Camera, began: Pose) -> None:
+    """A WARNING when CAMERA looks elsewhere than when its film BEGAN."""
+    if camera.control is None or not began.values():
+        return
+    try:
+        now = camera.control.pose()
+    except Err as e:
+        OUT.warn(f"{camera.name}: whether it turned during the film is not known: {e.text}", *e.hints)
+        return
+    if far := apart(began, now):
+        was, now_at = began.values(), now.values()
+        OUT.warn(f"{camera.name} turned during the film: "
+                 + ", ".join(f"{axis} {number(was[axis])} -> {number(now_at[axis])}" for axis in far),
+                 camera.control.others())
+
+
+# =========================================================================
+# recording: ffmpeg in a script of its own, for a still, a film and a live picture alike
+# =========================================================================
+
+STILL: Final = ("-r", "5", "-update", "1", "-atomic_writing", "1", "-q:v", "2")   # the last whole picture stays
+# zerolatency: x264 else holds back the first pictures, 3 s of them at 5 fps, and the count this waits for
+FILM: Final = ("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "20", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "96k",
+               # written in pieces of a second and made one whole at its end: a plain MP4 has its index there alone,
+               # so nothing could be seen of a film while it ran, nor after a power cut
+               "-movflags", "+hybrid_fragmented", "-frag_duration", "1000000", "-flush_packets", "1")
+# passthrough: ffmpeg takes a Mac's camera for one of 1000000 pictures a second and else stands at the first
+LIVE: Final = ("-an", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+               "-crf", "20", "-pix_fmt", "yuv420p", "-g", "30", "-f", "mpegts")
+Kind = Literal["still", "film", "live"]
+KINDS: Final[Mapping[Kind, tuple[str, tuple[str, ...]]]] = {      # the file's extension, how it is encoded
+    "still": ("jpg", STILL), "film": ("mp4", FILM), "live": ("ts", LIVE)}
+LIVE_HEIGHT: Final = 900        # of the window, as it opens: a portrait picture's own 1920 fit no screen
+SETTLED: Final = 2.0            # seconds of picture until exposure and focus are right; a film's tail
+FIRST_PICTURE_LIMIT: Final = 120.0      # someone may have to find the dialog on this Mac's screen
+SLOW_PICTURE: Final = 6         # seconds until a wait is explained: waking takes the Tiny 3 about 4
+KILL_AFTER: Final = 10          # seconds ffmpeg gets to finish its file
+_COUNTED = re.compile(r"frame=\s*[1-9]")
+_START = re.compile(r"^Input #0, .*?\bstart: ([0-9]+(?:\.[0-9]+)?)", re.DOTALL | re.MULTILINE)
+_SIZE = re.compile(r"^Output #0, .*?\bVideo: .*?\b(\d{2,5}x\d{2,5})\b", re.DOTALL | re.MULTILINE)
+_MODE_LINE = re.compile(r"\d+x\d+@|Selected pixel format|Overriding selected")
+_FAILURE = re.compile(r"\b(error|invalid|unrecognized|no such|cannot|could not|not supported|not permitted|not found"
+                      r"|failed|refused|denied|unauthorized|timed out|impossible)\b", re.IGNORECASE)
+
+
+def uptime() -> float:
+    """Seconds of this Mac's uptime: the clock macOS stamps a camera's pictures with."""
+    return time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+def job_script(ffmpeg: Sequence[str], base: Path) -> str:
+    """The dash script that runs FFMPEG until <base>.stop is there or this process is gone, and then
+    writes its exit status into <base>.ended. A TERM lets ffmpeg finish its file; one still running
+    KILL_AFTER seconds later is killed. All it says goes into <base>.pipe, which this process reads."""
+    return f"""#!/bin/dash
+# {SCRIPT_NAME}'s job: one still, film or live picture
+B={shlex.quote(os.fspath(base))}
+trap '' PIPE                            # nobody reads any more: ffmpeg still finishes its file
+kill -0 {os.getpid()} 2> /dev/null || exit 0    # ...and here the pipe would wait for a reader for ever
+exec 3<&0 > "$B.pipe" 2>&1
+{shlex.join(ffmpeg)} <&3 &
+F=$!
+n=0
+while kill -0 "$F" 2> /dev/null; do
+	if [ "$n" -gt 0 ] || [ -e "$B.stop" ] || ! kill -0 {os.getpid()} 2> /dev/null; then
+		n=$((n + 1))
+		[ "$n" -eq 1 ] && kill -TERM "$F"
+		if [ "$n" -eq {KILL_AFTER * 5} ]; then
+			echo "ffmpeg hung {KILL_AFTER} s after its TERM: killed"
+			kill -KILL "$F"
+		fi
+	fi
+	sleep 0.2
+done
+wait "$F"
+echo "$?" > "$B.ended.tmp"
+mv "$B.ended.tmp" "$B.ended"
+"""
+
+
+def without(secrets: Iterable[str], line: str) -> str:
+    """LINE with every one of SECRETS taken out, as written and percent-encoded."""
+    forms = {form for s in secrets if s for form in (s, urllib.parse.quote(s), urllib.parse.quote(s, safe=""))}
+    for form in sorted(forms, key=len, reverse=True):
+        line = line.replace(form, "***")
+    return line
+
+
+def failure_in(lines: Iterable[str]) -> str:
+    """The first of ffmpeg's LINES that says what went wrong, not one of the modes it then lists; "": none."""
+    for line in lines:
+        body = re.sub(r"^\[[^\]]+ @ 0x[0-9a-fA-F]+\]\s*", "", line).strip()
+        if _FAILURE.search(body) and not _MODE_LINE.match(body):
+            return body
+    return ""
+
+
+@dataclass(frozen=True)
+class Taken:
+    """A finished still or film."""
+    path: Path
+    text: str           # its line for the reader: path, bytes, picture size, ffmpeg's exit status
+
+
+class Recording:
+    """One still or film being taken: ffmpeg runs from `with` on. finish() ends it and keeps the file;
+    left without, it is ended too and leaves nothing -- but the log, when ffmpeg was at fault.
+
+    Beside the picture, by its <base>: .log stays; .job, .pipe, .stop, .ended and the picture under
+    way, .part, go. A live picture's .part is a pipe: whoever shows it reads it there."""
+
+    def __init__(self, camera: Camera, job: FilmJob, app: Path | None, films: Path, kind: Kind) -> None:
+        self._camera, self._job = camera, job
+        self._kind: Kind = kind
+        self._ext, encode = KINDS[kind]
+        self._ffmpeg = [program("ffmpeg"), "-nostdin", "-hide_banner", *job.input_args, *TRANSPOSE[camera.rotate],
+                        *encode, "-y"]
+        self._run_by = [program("open"), "-n", "-W", os.fspath(app), "--args"] if app else ["/bin/dash"]
+        self._films = films
+        self._lines: list[str] = []
+        self._counted = threading.Event()               # the first picture
+        self._listener = threading.Thread(target=self._listen, daemon=True)
+        self._keep_log = False                          # when the recording is given up
+        self._zero = 0.0                                # the film's beginning, on uptime()'s clock
+        self.exact = False                              # ...as ffmpeg said it, not as seen from here
+        self.began = datetime.datetime.now()
+
+    def _claim(self, films: Path) -> Path:
+        """<films>/<day>/<time>-<camera>, or -2 and so on when that is taken; its pipe is made."""
+        now = datetime.datetime.now()
+        day = films / now.strftime("%Y-%m-%d")
+        try:
+            day.mkdir(parents=True, exist_ok=True)
+            for n in itertools.count(1):
+                base = day / (now.strftime("%H%M%S-") + self._camera.name + (f"-{n}" if n > 1 else ""))
+                if not any(day.glob(f"{base.name}.*")):
+                    with contextlib.suppress(FileExistsError):
+                        os.mkfifo(f"{base}.pipe", 0o600)
+                        return base
+        except OSError as e:
+            raise Err("039", f"cannot write below {films}: {e.strerror}") from e
+        raise AssertionError("count() ends")
+
+    def file(self, ext: str) -> Path:
+        return Path(f"{self._base}.{ext}")
+
+    def part(self) -> Path:
+        """The picture under way."""
+        return self.file(f"part.{self._ext}")
+
+    def __enter__(self) -> Recording:
+        self._base = self._claim(self._films)
+        script = self.file("job")
+        if self._kind == "live":
+            os.mkfifo(self.part(), 0o600)
+        ffmpeg = [*self._ffmpeg, os.fspath(self.part())]
+        script.write_text(job_script(ffmpeg, self._base), encoding="utf-8")
+        argv = [*self._run_by, os.fspath(script)]
+        OUT.command(ffmpeg, f"by {script}, until {self.file('stop').name} is there beside it")
+        OUT.command(argv, "macOS gives the camera to an app that `open` started, never to a shell"
+                    if self._job.app else "out of reach of this terminal's Ctrl-C, which is for the command")
+        self._listener.start()
+        self._asked = uptime()
+        self._starter = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+        with contextlib.suppress(BrokenPipeError), cast(TextIO, self._starter.stdin) as stdin:
+            stdin.write(self._job.stdin or "")
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
+                 trace: TracebackType | None) -> None:
+        self._end()
+        for ext in (f"part.{self._ext}", f"part.{self._ext}.tmp", "job", "pipe", "stop", "ended", *([] if self._keep_log else ["log"])):
+            self.file(ext).unlink(missing_ok=True)
+        with contextlib.suppress(OSError):              # not empty: other films of the day
+            self._base.parent.rmdir()
+
+    def _listen(self) -> None:
+        """What ffmpeg says, line by line as it says it, the secrets taken out before anything is kept."""
+        def note(line: bytes) -> None:
+            text = without(self._job.secrets, line.decode("utf-8", "replace"))
+            self._lines.append(text)
+            log.write(text + "\n")
+            log.flush()
+            if _COUNTED.search(text):
+                self._counted.set()
+        with self.file("pipe").open("rb", buffering=0) as pipe, self.file("log").open("w", encoding="utf-8") as log:
+            rest = b""
+            while piece := pipe.read(65536):
+                *lines, rest = re.split(rb"[\r\n]+", rest + piece)
+                for line in lines:
+                    note(line)
+            if rest:
+                note(rest)
+
+    def _ended(self) -> str | None:
+        """ffmpeg's exit status once it has ended; "-" when its script never got to say one."""
+        gone = self._starter.poll() is not None         # asked first: its last act is to write the file
+        try:
+            return self.file("ended").read_text().strip()
+        except FileNotFoundError:
+            return "-" if gone else None
+
+    def _end(self) -> str:
+        """Ends ffmpeg, waits for it and for the last it said; its exit status."""
+        self.file("stop").touch()
+        limit = uptime() + KILL_AFTER + 5
+        while (rc := self._ended()) is None and uptime() < limit:
+            time.sleep(0.05)
+        self._hear_out()
+        return rc or "-"
+
+    def _hear_out(self) -> None:
+        """Waits until all that was said is in the log. The pipe is opened once more: a script that
+        never started leaves the listener waiting for a writer."""
+        with contextlib.suppress(OSError):
+            os.close(os.open(self.file("pipe"), os.O_WRONLY | os.O_NONBLOCK))
+        self._listener.join(5)
+
+    def _evidence(self) -> list[str]:
+        """What ffmpeg, or what was to start it, said went wrong; and the log, which now stays."""
+        self._hear_out()
+        self._keep_log = True
+        said = "" if self._starter.poll() is None else cast(TextIO, self._starter.stderr).read().strip()
+        return [*filter(None, (failure_in(self._lines), said)), f"all ffmpeg said: {self.file('log')}"]
+
+    def wait_first_picture(self, meanwhile: Callable[[], object] = lambda: None) -> None:
+        """Waits until a picture is counted: a camera's sound may come seconds before. MEANWHILE is called
+        again and again: an error it raises ends the wait."""
+        name = self._camera.name
+        OUT.phase = f"while waiting for {name}'s first picture: none was taken"
+        told = False
+        while not self._counted.wait(0.1):
+            meanwhile()
+            waited = uptime() - self._asked
+            if (rc := self._ended()) is not None:
+                hints = self._evidence()
+                if not self._counted.is_set():          # else it came with the last it said
+                    raise Err("040", f"{name}: no picture, ffmpeg ended before the first one [{rc}]", 1, *hints)
+            elif waited > FIRST_PICTURE_LIMIT:
+                self._end()
+                raise Err("041", f"{name}: no picture after {FIRST_PICTURE_LIMIT:.0f} s", 1, *self._evidence(),
+                          *(["does a dialog on this Mac's screen ask to allow the camera?"] if self._job.app else []))
+            elif waited > SLOW_PICTURE and not told:
+                OUT.say(f"  {name}: waiting for its first picture" + (
+                    " -- a first film asks on this Mac's screen to allow camera and microphone for MyCamera"
+                    if self._job.app else ""))
+                told = True
+        now = uptime()
+        said = _START.search("\n".join(self._lines)) if self._job.clock == "uptime" else None
+        self._zero = float(said.group(1)) if said else now
+        self.exact = said is not None and self._asked - 1 <= self._zero <= now
+        if not self.exact:
+            self._zero = now
+        self.began = datetime.datetime.now() - datetime.timedelta(seconds=now - self._zero)
+
+    def at(self) -> float:
+        """Where the film is now, in seconds from its beginning."""
+        return uptime() - self._zero
+
+    def stamp(self, at: float) -> str:
+        """AT as it is printed; "about" when the film's beginning is only known as seen from here."""
+        return f"{'' if self.exact else 'about '}+{at:.1f} s"
+
+    def run_for(self, seconds: float) -> bool:
+        """Lets SECONDS more be taken; False: ffmpeg ended before."""
+        end = uptime() + seconds
+        while (left := end - uptime()) > 0 and self._ended() is None:
+            time.sleep(min(left, 0.1))
+        return self._ended() is None
+
+    def ended_at(self) -> float | None:
+        """Where the film ended by itself; None: it goes on."""
+        if self._ended() is None:
+            return None
+        with contextlib.suppress(FileNotFoundError):
+            return self.at() - (time.time() - self.file("ended").stat().st_mtime)
+        return self.at()
+
+    def why_ended(self) -> tuple[str, str]:
+        """ffmpeg's exit status, and what it said went wrong; the log stays."""
+        self._hear_out()
+        self._keep_log = True
+        return self._ended() or "-", failure_in(self._lines) or f"see {self.file('log')}"
+
+    def finish(self) -> Taken:
+        """Ends the recording and keeps its file; called again, after a Ctrl-C, it takes up where it was."""
+        rc = self._end()
+        part, path = self.part(), self.file(self._ext)
+        if part.is_file() and part.stat().st_size:
+            part.replace(path)
+        if not path.is_file():
+            raise Err("042", f"{self._camera.name}: ffmpeg wrote no picture [{rc}]", 1, *self._evidence())
+        self._keep_log = True
+        size = path.stat().st_size
+        turned = _SIZE.search("\n".join(self._lines))
+        OUT.detail(f"all ffmpeg said: {self.file('log')}")
+        return Taken(path, f"  {self._camera.name}: {path} ("
+                     + (f"{size / 1e6:.1f} MB" if size >= 1e6 else f"{size / 1e3:.0f} KB")
+                     + (f", {turned.group(1)}" if turned else "") + f", ffmpeg [{rc}])")
+
+
+@dataclass(frozen=True)
+class Take:
+    """What to record: a still, or a film of SECONDS, or of a COMMAND's run."""
+    camera: Camera
+    preset: str = ""
+    to: Pose | None = None      # the preset's pose
+    seconds: int = 0
+    command: tuple[str, ...] = ()
+
+
+def mac_app(state: Path) -> Path:
+    """The app a Mac's camera needs; said when it had to be built."""
+    from picture_macos import camera_app
+    app, why = camera_app(state)
+    if why:
+        OUT.say(f"  built {app}")
+        OUT.say(f"    ({why}; signed ad hoc)")
+    return app
+
+
+def run_command(camera: Camera, command: Sequence[str]) -> int:
+    """COMMAND run on this terminal to its end: its exit status, 128+N for a signal N. A Ctrl-C is the
+    command's, which shares the terminal; here it only says that the film goes on."""
+    def on_int(_signum: int, _frame: FrameType | None) -> None:
+        with contextlib.suppress(OSError):
+            os.write(2, f"\n  {camera.name}: Ctrl-C went to the command; it is filmed until it ends\n".encode())
+    OUT.command(command, "what is filmed")
+    before = signal.signal(signal.SIGINT, on_int)
+    try:
+        rc = subprocess.Popen(command).wait()
+        return 128 - rc if rc < 0 else rc
+    except OSError as e:
+        raise Err("046", f"film: cannot start {command[0]}: {e.strerror}", 127) from e
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def film_command(rec: Recording, take: Take) -> tuple[str, int]:
+    """Films TAKE's command, and SETTLED seconds more: when in the film it ran, and its exit status."""
+    what = f"`{shlex.join(take.command)}`"
+    start = rec.at()
+    rc = run_command(take.camera, take.command)
+    end = rec.at()
+    if (ended := rec.ended_at()) is not None:
+        why, reason = rec.why_ended()
+        OUT.warn(f"{take.camera.name}: the film ended at {rec.stamp(ended)}, before {what} did (ffmpeg [{why}])",
+                 reason)
+    rec.run_for(SETTLED)
+    return f"{what} ran from {rec.stamp(start)} to {rec.stamp(end)} of the film, rc {rc}", rc
+
+
+def film_seconds(rec: Recording, take: Take) -> int:
+    """Films TAKE's seconds, and SETTLED more: 0, or 1 for a film that ended before."""
+    if rec.run_for(take.seconds):
+        rec.run_for(SETTLED)
+        return 0
+    why, reason = rec.why_ended()
+    OUT.warn(f"{take.camera.name}: the film ended at {rec.stamp(rec.ended_at() or 0)}, before its "
+             f"{take.seconds} s were over (ffmpeg [{why}])", reason)
+    return 1
+
+
+def opening(camera: Camera, site: Site, films: Path | None, kind: Kind = "still") -> Recording:
+    """CAMERA's picture, ready for `with` to open it. It is opened for a turn and for `save` too, and
+    then nothing of it is kept: asleep, the Tiny 3 ignores every turn and says it looks where it sleeps."""
+    if absent := camera.picture.absent():
+        reason, *hints = absent.split("\n")
+        raise Err("012", f"{camera.name}: {reason}", 1, *hints)
+    job = camera.picture.job()
+    state = make_state(site)
+    return Recording(camera, job, mac_app(state) if job.app else None, films or state / "films", kind)
+
+
+def record(take: Take, site: Site, films: Path | None) -> int:
+    """Takes it: 0, or the exit status of its command. The picture is opened first, then the camera
+    turned, and only when it has arrived the still is taken or the command started."""
+    camera, name = take.camera, take.camera.name
+    still = not take.seconds and not take.command
+    if take.command and not shutil.which(take.command[0]):
+        raise Err("043", f"film: there is no command {take.command[0]}", 127)
+    ready = opening(camera, site, films, "still" if still else "film")
+    turning = check_aim(camera, take.to, take.preset) if take.to else None
+    what = f"`{shlex.join(take.command)}`"
+    with ready as rec:
+        rec.wait_first_picture()
+        if take.to and turning:
+            began = turn(camera, turning, take.to, take.preset,
+                         f"{what} was not started" if take.command else "nothing was taken")
+        else:
+            began = steady(camera)
+        OUT.phase = f"while {name} was {'taking the still' if still else 'filming'}: nothing was kept"
+        if still:
+            if not rec.run_for(SETTLED):
+                rc, why = rec.why_ended()
+                raise Err("044", f"{name}: ffmpeg ended before the still was taken [{rc}]", 1, why)
+            OUT.say(rec.finish().text)
+            return 0
+        if (ended := rec.ended_at()) is not None:
+            rc, why = rec.why_ended()
+            raise Err("045", f"{name}: the film ended at {rec.stamp(ended)}, before "
+                             f"{what + ' was started' if take.command else 'it had begun'} (ffmpeg [{rc}])", 1, why)
+        try:
+            span, rc = film_command(rec, take) if take.command else ("", film_seconds(rec, take))
+            taken = rec.finish()
+        except KeyboardInterrupt:
+            taken = rec.finish()
+            OUT.phase = f"while {name} was filming: the film so far is kept, {taken.path}"
+            raise
+        write_atomic(rec.file("times"), "".join(f"{line}\n" for line in (
+            f"film: {taken.path}", f"start: {rec.began.isoformat(timespec='milliseconds')}"
+            + (" (as ffmpeg says)" if rec.exact else " (about: when the first picture was seen)"),
+            *([f"command: {shlex.join(take.command)}", span] if take.command else []))), 0o644)
+    OUT.say(taken.text)
+    if span:
+        OUT.say(f"  {name}: {span}")
+    OUT.phase = f"after the film: it is kept, {taken.path}"
+    say_turned(camera, began)
+    return rc
+
+
+CLOSES_IN: Final = 2.0          # seconds a window gets to close; one was seen that stayed until it was killed
+
+
+def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None) -> int:
+    """Shows CAMERA's picture in a window of ffplay's until that is closed, turning it to PRESET's pose first.
+    -V: with its angles, and on a terminal with keys that turn it."""
+    from live_angles import Angles
+    from live_keys import Steering, terminal
+    name, ffplay = camera.name, program("ffplay")
+    ready = opening(camera, site, config.films, "live")
+    turning = check_aim(camera, to, preset) if to else None
+    ranges: dict[Axis, Range] = {}
+    if OUT.verbose:
+        ranges = camera.shown_ranges()
+    with ready as rec, tempfile.TemporaryFile("w+", errors="replace") as said, tempfile.TemporaryDirectory() as folder:
+        angles = Angles(camera, ranges, Path(folder)) if "pan" in ranges or "tilt" in ranges else None
+        fd = terminal()
+        steering = Steering(fd, config, camera, ranges, angles) if angles and fd is not None else None
+        argv = [ffplay, "-hide_banner", "-loglevel", "error", "-nostats", "-fflags", "nobuffer", "-flags", "low_delay",
+                "-probesize", "200000", "-analyzeduration", "500000", "-sync", "ext", "-framedrop", "-an",
+                *(("-vf", angles.filter()) if angles else ()), *(("-alwaysontop",) if steering else ()), "-y", f"{LIVE_HEIGHT}",
+                "-window_title", f"{name} -- {'its keys work in the terminal' if steering else 'q closes it'}",
+                "-f", "mpegts", "-i", os.fspath(rec.part())]
+        OUT.command(argv, "the window; it reads the picture from a pipe, nothing is kept")
+        # the window comes up without taking the keyboard from the terminal: SDL, which draws it, reads this
+        shown = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=said,
+                                 env={**os.environ, **({"SDL_MAC_BACKGROUND_APP": "1"} if steering else {})})
+
+        def closed() -> bool:
+            """Whether the window was closed; one that ffplay could not show is an error. The angles it shows
+            are brought up to date here, as this is asked all the time."""
+            if angles:
+                angles.update()
+            if rc := shown.poll():
+                said.seek(0)
+                raise Err("075", f"{name}: ffplay cannot show the picture [{rc}]", 1, *said.read().splitlines()[:3])
+            return rc == 0
+        try:
+            rec.wait_first_picture(closed)
+            if to and turning:
+                turn(camera, turning, to, preset, "its window was closed again", clock=angles or time)
+            OUT.say(f"  {name}: live, until its window is closed (q)")
+            with steering or contextlib.nullcontext():
+                while True:
+                    OUT.phase = f"while {name} was shown live: nothing is kept"
+                    if ended := rec.ended_at() is not None:     # by a closed window too, gone perhaps a moment later
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            shown.wait(CLOSES_IN)
+                    if closed():
+                        return 0
+                    if ended:
+                        rc, why = rec.why_ended()
+                        raise Err("076", f"{name}: the live picture ended (ffmpeg [{rc}])", 1, why)
+                    if not steering:
+                        time.sleep(0.1)
+                    elif not steering.next(closed):
+                        return 0
+        finally:
+            shown.terminate()
+            try:
+                shown.wait(CLOSES_IN)
+            except subprocess.TimeoutExpired:
+                shown.kill()
+                shown.wait()
+
+
+# =========================================================================
+# the commands
+# =========================================================================
+
+VERBS: Final = ("list", "still", "film", "live", "aim", "save")
+
+
+@dataclass(frozen=True)
+class Call:
+    """A command line, taken apart."""
+    verb: str
+    words: tuple[str, ...]          # what follows the verb, options aside
+    seconds: int = 0                # film: 0, none given
+    command: tuple[str, ...] = ()   # film: what follows --
+
+
+def pick(config: Config, words: Sequence[str]) -> tuple[Camera, tuple[str, ...]]:
+    """The camera WORDS begin with, else the default one; and the words after it."""
+    if words and (named := config.camera(words[0])):
+        return named, tuple(words[1:])
+    if config.default is None:
+        raise Err("047", f"{words[0]}: no camera, and there is no default one whose preset it could be" if words
+                  else "which camera?", 2, config.names(), f"[{SCRIPT_NAME}] default names the usual one")
+    return config.default, tuple(words)
+
+
+def preset_named(config: Config, camera: Camera, name: str) -> tuple[str, Pose]:
+    """CAMERA's preset NAME, its number or its label: what it is called, and its view."""
+    found = camera.presets.get(name)
+    if found is None:
+        raise Err("048", f"{name}: no camera, and no preset of {camera.name}", 2, config.names(),
+                  f"presets of {camera.name}: {camera.presets.names()}")
+    return str(found), found.pose
+
+
+@dataclass(frozen=True)
+class Report:
+    """What one camera said of itself."""
+    camera: Camera
+    absent: str | None = None
+    ranges: Mapping[Axis, Range] = field(default_factory=dict[Axis, Range])
+    pose: Pose | None = None
+    trouble: Err | None = None      # it is there and did not say all, or that could not be asked
+
+
+def report(camera: Camera) -> Report:
+    try:
+        absent = camera.picture.absent()
+        if absent or camera.control is None:
+            return Report(camera, absent)
+        ranges = camera.ranges()
+        return Report(camera, None, ranges, camera.control.pose() if ranges else None)
+    except Err as e:
+        return Report(camera, trouble=e)
+
+
+def presets_in(r: Report) -> Sequence[Preset] | None:
+    """The presets of R's camera; None: the camera keeps them and is not there to say."""
+    kept_there = bool(r.camera.presets.KEPT)
+    return None if kept_there and (r.absent or r.trouble) else r.camera.presets.all()
+
+
+def cmd_list(config: Config, site: Site, call: Call) -> int:
+    """`list`: a line per camera, all asked at once; one camera: more of it."""
+    one = config.camera(call.words[0]) if call.words else None
+    if call.words[1 if one else 0:]:
+        raise Err("049", f"list: {call.words[-1]}: no camera", 2, config.names())
+    OUT.phase = "while the cameras were asked: nothing was changed"
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        reports = list(pool.map(report, [one] if one else config.cameras))
+    if one:
+        list_one(reports[0], presets_in(reports[0]))
+    else:
+        OUT.table([("CAMERA", "THERE", "PICTURE", "CAN", "LOOKS AT"), *(row(config, r) for r in reports)])
+    for r in reports:
+        about = r.camera.picture.about()
+        OUT.detail(f"{r.camera.name}: {r.camera.kind}, {about.source}")
+        if r.trouble:
+            OUT.warn(r.trouble.text, *r.trouble.hints)
+    return 0
+
+
+def row(config: Config, r: Report) -> tuple[str, ...]:
+    """A camera's line in the table; "?": it could not be asked."""
+    camera, unknown = r.camera, "?" if r.trouble else "-"
+    fps = camera.picture.about().framerate
+    return (camera.name + (" *" if camera is config.default else ""),
+            "?" if r.trouble else "no" if r.absent else "yes",
+            " ".join(filter(None, (camera.size() or camera.kind, fps and f"{fps} fps"))),
+            " ".join(r.ranges) or unknown, look_text(r.pose, r.ranges) if r.pose else unknown)
+
+
+def list_one(r: Report, presets: Sequence[Preset] | None) -> None:
+    """All about one camera."""
+    camera, about = r.camera, r.camera.picture.about()
+    size = "x".join(map(str, about.size)) if about.size else "its own size"
+    if camera.rotate:
+        size += f" turned by {camera.rotate}" + (f": {camera.size()}" if about.size else "")
+    there, *hints = (r.absent or "").split("\n")
+    OUT.say(f"{camera.name}: {'not asked' if r.trouble else 'not there' if r.absent else 'there'}, {about.source}, "
+            f"{size}" + (f", {about.framerate} fps" if about.framerate else ""))
+    if r.absent:
+        OUT.say(f"  why       {there}")
+        for hint in hints:
+            OUT.say(f"            {hint}")
+    if r.pose:
+        OUT.say(f"  looks at  {look_text(r.pose, r.ranges)}")
+        OUT.say(f"  can       {', '.join(f'{axis} {range_text(can)}' for axis, can in r.ranges.items())}")
+    elif not (r.absent or r.trouble):
+        OUT.say("  can       not turn, zoom or focus")
+    if presets is None:
+        OUT.say(f"  presets   not known: {camera.presets.KEPT}")
+        return
+    if not presets:
+        if camera.control and (r.absent or r.trouble or r.ranges):
+            OUT.say(f"  presets   none: {SCRIPT_NAME} save {camera.name} <preset> keeps where it looks")
+        return
+    lines = [": ".join(filter(None, (str(preset), view_text(preset.pose, r.ranges)))) for preset in presets]
+    for lead, line in itertools.zip_longest(("presets",), [*filter(None, [camera.presets.KEPT]), *lines], fillvalue=""):
+        OUT.say(f"  {lead:8}  {line}")
+
+
+def cmd_take(config: Config, site: Site, call: Call) -> int:
+    """`still`, `film` and `live`."""
+    if call.verb == "film" and bool(call.seconds) == bool(call.command):
+        raise Err("009", "film: how long? --seconds N, or -- <command>" + (", not both" if call.seconds else ""), 2)
+    camera, rest = pick(config, call.words)
+    if len(rest) > 1:
+        raise Err("050", f"{call.verb}: {rest[1]}: one camera and one preset at most", 2, config.names())
+    preset, to = preset_named(config, camera, rest[0]) if rest else ("", None)
+    if call.verb == "live":
+        return live(config, site, camera, preset, to)
+    return record(Take(camera, preset, to, call.seconds, call.command), site, config.films)
+
+
+def cmd_aim(config: Config, site: Site, call: Call) -> int:
+    """`aim`: to a preset, or to the axes named."""
+    camera, rest = pick(config, call.words)
+    if not rest:
+        raise Err("051", "aim: where to? a preset, or pan=<n> tilt=<n> zoom=<n> focus=<n>|auto", 2,
+                  f"presets of {camera.name}: {camera.presets.names()}")
+    pairs = [word.partition("=") for word in rest if "=" in word]
+    if pairs and len({axis for axis, _, _ in pairs}) < len(rest):
+        raise Err("052", f"aim: {' '.join(rest)}: a preset, or each axis once", 2)
+    if pairs:
+        try:
+            preset, to = "", pose_from({axis: value for axis, _, value in pairs})
+        except ValueError as e:
+            raise Err("053", f"aim: {e}", 2) from e
+    elif len(rest) == 1:
+        preset, to = preset_named(config, camera, rest[0])
+    else:
+        raise Err("054", f"aim: {rest[1]}: one camera and one preset at most", 2, config.names(),
+                  *(f"an angle is one word: {axis}={value}" for axis, value in zip(rest, rest[1:]) if axis in TYPED))
+    control = check_aim(camera, to, preset)
+    with opening(camera, site, config.films) as rec:
+        rec.wait_first_picture()
+        turn(camera, control, to, preset)
+    return 0
+
+
+def cmd_save(config: Config, site: Site, call: Call) -> int:
+    """`save`: where the camera looks now, under a number or a label. One that is there keeps its other name."""
+    camera, rest = pick(config, call.words)
+    if len(rest) != 1:
+        raise Err("055", "save: one number or label for where the camera looks now: save [<camera>] <preset>", 2)
+    if there := camera.presets.get(rest[0]):
+        number, label = there.number, there.label
+    elif re.fullmatch("[1-9][0-9]*", rest[0]):
+        number, label = int(rest[0]), ""
+    else:
+        number, label = camera.presets.free(), rest[0]
+        check_label(config, camera.presets, number, label)
+    if camera.control is None or not camera.ranges():
+        raise Err("057", f"{camera.name} cannot turn, zoom or focus: there is nothing to save", 2)
+    with opening(camera, site, config.films) as rec:
+        rec.wait_first_picture()
+        save_view(camera, camera.control, number, label)
+    return 0
+
+
+# =========================================================================
+# zsh completion: what can be typed next is asked of the tool at every Tab
+# =========================================================================
+
+ZSH_COMPLETION: Final = r"""#compdef my-camera
+
+_my-camera() {
+    local dashes=$words[(i)--]
+    if (( dashes < CURRENT )); then             # behind --: a command line of its own
+        shift $dashes words
+        (( CURRENT -= dashes ))
+        _normal
+        return
+    fi
+    case $words[CURRENT-1] in
+        --config|--create-config|-D) _files ;;
+    esac
+    local line
+    local -a whole open
+    for line in ${(f)"$(my-camera diag complete ${(Q)words[2,CURRENT-1]} 2>/dev/null)"}; do
+        if [[ $line == *=:* ]]; then
+            open+=$line
+        else
+            whole+=$line
+        fi
+    done
+    _describe 'my-camera' whole
+    _describe 'axis' open -S ''
+}
+
+_my-camera "$@"
+"""
+
+
+def soon(ask: Callable[[], list[Preset]]) -> list[Preset]:
+    """What ASK gives, or nothing: a Tab waits a second at most for a camera, and shows no error."""
+    found: list[Preset] = []
+
+    def asked() -> None:
+        with contextlib.suppress(Err):
+            found.extend(ask())
+    asking = threading.Thread(target=asked, daemon=True)
+    asking.start()
+    asking.join(1)
+    return found
+
+
+def complete(config: Config | None, words: Sequence[str]) -> list[str]:
+    """What may follow WORDS on the command line, each as `<word>:<what it is>`."""
+    typed = [w for w in itertools.dropwhile(lambda w: w not in VERBS, words) if not w.startswith("-")]
+    if not typed:
+        return ["list:each camera, what it can do, where it looks", "still:one picture",
+                "film:a film of N seconds, or of a command", "live:the picture in a window", "aim:turn, zoom or focus",
+                "save:keep where the camera looks as a preset", "-Q:errors only", "-V:more detail",
+                "-D:each command run", "--config:this config file", "--create-config:the default config",
+                "--run-tests:the tests", "--version:the version", "-h:the usage"]
+    verb, *rest = typed
+    named = config.camera(rest[0]) if config and rest else None
+    camera = named or (config.default if config else None)
+    found = [f"{c.name}:camera" for c in config.cameras] if config and not rest else []
+    if camera and verb != "list" and not rest[1 if named else 0:]:
+        found += [f"{preset.label or preset.number}:preset {preset.number} of {camera.name}".replace(":", r"\:", preset.label.count(":"))
+                  for preset in soon(camera.presets.all)]
+    if verb == "aim":
+        used = {word.partition("=")[0] for word in rest}
+        found += [f"{axis}=:{axis} to a number" + (", or auto" if axis == "focus" else "")
+                  for axis in TYPED if axis not in used]
+    if verb == "film":
+        found += ["--seconds:as many seconds", "--:film the command that follows"]
+    return found
+
+
+def install_completion() -> None:
+    """~/.zsh/completions/_my-camera, rewritten when it differs, and ~/.zshrc's fpath line, once. Best
+    effort: a HOME that cannot be written never fails the run."""
+    home = Path.home()
+    file = home / ".zsh" / "completions" / f"_{SCRIPT_NAME}"
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        if not (file.is_file() and file.read_text() == ZSH_COMPLETION and file.stat().st_mode & 0o777 == 0o644):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(file, ZSH_COMPLETION, 0o644)       # compinit skips a 600 file silently
+            for dump in home.glob(".zcompdump*"):
+                dump.unlink()                               # a cache: the next shell makes it anew
+        zshrc = (home / ".zshrc").resolve()
+        text = zshrc.read_text()
+        if ".zsh/completions" not in text:
+            line = f"# {SCRIPT_NAME}'s zsh completion\nfpath=(~/.zsh/completions $fpath)\n"
+            if omz := re.search(r"^[ \t]*(source|\.) .*oh-my-zsh\.sh", text, re.MULTILINE):
+                text = text[:omz.start()] + line + text[omz.start():]       # it runs compinit itself
+            else:
+                text += f"\n{line}autoload -Uz compinit && compinit\n"
+            write_atomic(zshrc, text, zshrc.stat().st_mode & 0o7777)
+
+
+# =========================================================================
+# main
+# =========================================================================
+
+@dataclass
+class Options:
+    """What the options of a command line ask for, beside its command."""
+    config: str = ""
+    admin: Callable[[], int] | None = None      # --version and the like: done instead of a command
+
+
+def create_config(name: str) -> int:
+    """--create-config [FILE]: the default config, never over a file that is there."""
+    if not name:
+        print(DEFAULT_CONFIG, end="")
+        return 0
+    try:
+        with open(name, "x", encoding="utf-8") as f:
+            f.write(DEFAULT_CONFIG)
+    except FileExistsError as e:
+        raise Err("060", f"{name} is there: --create-config writes a new file only", 2) from e
+    except OSError as e:
+        raise Err("061", f"cannot write {name}: {e.strerror}") from e
+    OUT.say(f"  wrote {name}: name your cameras in it")
+    return 0
+
+
+def show(text: str) -> Callable[[], int]:
+    def shown() -> int:
+        print(text)
+        return 0
+    return shown
+
+
+def parse(argv: Sequence[str]) -> tuple[Options, Call]:
+    """The command line ARGV: options stand before the command or behind it, up to a --."""
+    options, words, seconds = Options(), list[str](), ""
+    left = collections.deque(argv)
+    command: tuple[str, ...] | None = None
+
+    def value(given: str, equals: str) -> str:
+        """What follows an option: =VALUE, or the next word; "": nothing does."""
+        return given if equals else left.popleft() if left and not left[0].startswith("-") else ""
+
+    while left and options.admin is None:
+        word = left.popleft()
+        option, equals, given = word.partition("=") if word.startswith("-") else ("", "", "")
+        if word == "--":
+            command = tuple(left)
+            break
+        if word == "diag" and not words:                # its words are another command line's
+            words = [word, *left]
+            break
+        if not option:
+            words.append(word)
+        elif option in ("-h", "--help"):
+            options.admin = show(USAGE.rstrip("\n"))
+        elif option == "--version":
+            options.admin = show(version_line())
+        elif option in ("-Q", "--quiet"):
+            OUT.quiet = not OUT.verbose
+        elif option in ("-V", "--verbose"):
+            OUT.verbose, OUT.quiet = True, False
+        elif option in ("-D", "--debug"):
+            OUT.debug = OUT.verbose = True
+            OUT.quiet = False
+            if equals or not words and left and left[0] not in (*VERBS, "diag"):
+                if log := value(given, equals):
+                    try:
+                        open(log, "a", encoding="utf-8").close()
+                    except OSError as e:
+                        raise Err("073", f"-D: cannot write {log}: {e.strerror}", 2) from e
+                    OUT.log = Path(log).absolute()
+        elif option == "--config":
+            options.config = value(given, equals)
+            if not options.config:
+                raise Err("062", "--config: which file?", 2)
+        elif option == "--create-config":
+            options.admin = lambda name=value(given, equals): create_config(name)
+        elif option == "--run-tests":
+            options.admin = lambda what=tuple(left): run_tests(what)
+        elif option == "--seconds":
+            seconds = value(given, equals) or "nothing"
+        elif option.lstrip("-") in VERBS:
+            raise Err("063", f"{word}: no such option; you mean: {SCRIPT_NAME} {option.lstrip('-')}", 2)
+        else:
+            raise Err("064", f"{word}: no such option", 2, f"{SCRIPT_NAME} -h lists them")
+    if options.admin:
+        return options, Call("", ())
+    if not words or words[0] not in (*VERBS, "diag"):
+        raise Err("065", f"{words[0]}: no such command" if words else "which command?", 2,
+                  f"{', '.join(VERBS)} -- {SCRIPT_NAME} -h explains them")
+    if words[0] == "diag":
+        return options, Call("diag", tuple(words[1:]))
+    if words[0] != "film" and (seconds or command is not None):
+        raise Err("066", f"{words[0]} takes no {'--seconds' if seconds else '--'}: only film does", 2)
+    if seconds and not re.fullmatch(r"0*[1-9]\d*", seconds):
+        raise Err("067", f"film: --seconds {seconds}: whole seconds, 1 or more", 2)
+    return options, Call(words[0], tuple(words[1:]), int(seconds or 0), command or ())
+
+
+def main(argv: Sequence[str]) -> int:
+    options, call = parse(argv)
+    if options.admin:
+        return options.admin()
+    site = read_site()
+    if call.verb == "diag":
+        return diag(site, options, call)
+    config = read_config(config_files(site, options.config), site.state())
+    enter_venv(tuple(itertools.chain.from_iterable(c.needs for c in config.cameras)))
+    OUT.detail(f"config: {', '.join(config.files)}")
+    return {"list": cmd_list, "still": cmd_take, "film": cmd_take, "live": cmd_take, "aim": cmd_aim, "save": cmd_save}[call.verb](
+        config, site, call)
+
+
+def diag(site: Site, options: Options, call: Call) -> int:
+    """`diag complete <words>`: what the completion offers; without a usable config, the commands alone."""
+    if call.words[:1] != ("complete",):
+        raise Err("068", "diag: there is `diag complete <words>`, which the zsh completion asks", 2)
+    config = None
+    with contextlib.suppress(Err):
+        config = read_config(config_files(site, options.config), site.state())
+    print("".join(f"{line}\n" for line in complete(config, call.words[1:])), end="")
+    return 0
+
+
+def entry(launcher: str) -> NoReturn:
+    """Called by the launcher with its own path: runs one command line, and turns every failure into
+    plain lines on stderr."""
+    global _launcher
+    _launcher = launcher
+    install_completion()
+    try:
+        rc = main(sys.argv[1:])
+    except Err as e:
+        OUT.trouble(f"ERROR {e.code} [{e.rc}]: {e.text}", e.hints)
+        rc = e.rc
+    except KeyboardInterrupt:
+        OUT.trouble(f"{SCRIPT_NAME}: interrupted (Ctrl-C) {OUT.phase}", ())
+        rc = 130
+    except BrokenPipeError:             # `| head`: whoever read this has enough
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        rc = 141
+    except Exception as e:              # a bug: its trace is for a file, never for the screen
+        OUT.trouble(f"ERROR 069 [70]: unexpected, {OUT.phase}: {type(e).__name__}: {e}",
+                    [f"the trace: {write_trace()}"])
+        rc = 70
+    sys.exit(rc)
+
+
+def write_trace() -> Path:
+    """The failure being handled, in full, in this user's log directory, else in the temp directory."""
+    folder = Path(tempfile.gettempdir())
+    with contextlib.suppress(Err):
+        logs = Path(read_site().log_base_dir) / user()
+        folder = logs if os.access(logs, os.W_OK) else folder
+    file = folder / f"{SCRIPT_NAME}.trace"
+    file.write_text(traceback.format_exc(), encoding="utf-8")
+    return file
+
+
+# =========================================================================
+# tests -- --run-tests [FILTER | --list | --titles FILE]. No camera, no app, no USB device and no
+# network is touched: `open` and ffmpeg are scripts, the camera on USB is what a real one answered
+# =========================================================================
+
+# An OBSBOT Tiny 3, recorded on 2026-12-22: its configuration descriptor, and its answers by selector
+# and request (now, minimum, maximum, what may be done with it)
+TINY3: Final = bytes.fromhex("""
+    0902f002060104c001080b00020e03000509040000010e0100050d240110015100006cdc0201011224020101020000000000
+    000000033a3e020c24050301900102dff700001d24060291721e9a436883466d9239bc7906ee4913010304ffff3f00000924
+    0307010100020007058603100008052503100009040100010e0200060f240102b7018100070000000104000b240601050001
+    000000004224070100800738040080533b0000a77600483f00151605000a854501000a8b0200b18b0200400d030015160500
+    62170500801a06009a5b060020a107002a2c0a003224070200000f700800001a4f00001a4f0020fd00151605000615160500
+    62170500801a06009a5b060020a107002a2c0a0042240703000005d00200002f0d0000bc3400201c00151605000a85450100
+    0a8b0200b18b0200400d03001516050062170500801a06009a5b060020a107002a2c0a0032240704000005c0030000941100
+    0050460080250015160500061516050062170500801a06009a5b060020a107002a2c0a0032240705008007a00500008d2700
+    001a4f0060540015160500061516050062170500801a06009a5b060020a107002a2c0a0006240d0101041b24040202595559
+    3200001000800000aa00389b711001000000002e240501008002680100c04b03008097060008070015160500051516050080
+    1a06009a5b060020a107002a2c0a002e240502008002e001000065040000530700600900151605000515160500801a06009a
+    5b060020a107002a2c0a0006240d01010407058102000200080b02020100000809040200000101000809240100012b000103
+    0c2402010102000203000d0c09240302010100040e0d24060401020300000000000f09040300000102001309040301010102
+    0014072401020101000b2402010203180180bb0009058205260104000007250101000000080b040202020118090404000102
+    02011605240010010524010005042402020524060405070583030a000909040500020a000017070585020002000705040200
+    0200
+""")
+TINY3_SAYS: Final[Mapping[int, Mapping[int, str]]] = {
+    0x0D: {0x81: "e0a5010000000000", 0x82: "e0dbf8ff600efbff", 0x83: "20240700a0f10400", 0x86: "03"},     # pantilt
+    0x0E: {0x81: "0b000b00", 0x82: "00010001", 0x83: "00500078", 0x86: "03"},     # pantilt by speed
+    0x0B: {0x81: "0000", 0x82: "0000", 0x83: "6400", 0x86: "03"},     # zoom
+    0x06: {0x81: "6400", 0x82: "0000", 0x83: "6400", 0x86: "03"},     # focus
+    0x08: {0x81: "01", 0x82: "00", 0x83: "00", 0x86: "03"},     # focus auto
+    0x0F: {0x81: "5a00", 0x82: "4cff", 0x83: "b400", 0x86: "01"},     # roll
+}
+# Constructed, not recorded: a video camera whose camera terminal lists no control, as the Logitech
+# 046D:0991 was seen to have none
+NO_CONTROLS: Final = bytes.fromhex("""
+    09 02 24 00 01 01 00 80 fa
+    09 04 00 00 01 0e 01 00 00
+    12 24 02 01 01 02 00 00 00 00 00 00 00 00 03 00 00 00
+""")
+
+
+@contextlib.contextmanager
+def alone(file: Path) -> Generator[None, None, None]:
+    """No other process of a test changes FILE meanwhile: what one writes, another does not write over."""
+    with file.with_suffix(".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+class StandInUsb:
+    """pyusb's backend with one camera on USB, replaying a recording. Where it looks is in FILE, so that
+    every process sees the same camera: a request to turn sets `to`, and it gets there at `speed`
+    degrees a second (0: at once). `drops`: how many requests to turn lose their tilt. `sleeps`: as the
+    Tiny 3, while no picture is open (`awake`, made by the stand-in ffmpeg) it is at pan -81, and a
+    request to turn is accepted and does nothing. As the Tiny 3, an angle takes it down to tilt -59 only,
+    a speed further, and a speed's pan goes the other way round, and moves nothing in its first 0.1 s;
+    `held`: no speed moves it. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
+    wherever it looks by then. NOW: the time it goes by."""
+
+    def __init__(self, file: Path, now: Callable[[], float] = time.time) -> None:
+        self._file, self._time = file, now
+
+    def _asleep(self, state: dict[str, float]) -> bool:
+        return bool(state.get("sleeps")) and not self._file.with_name("awake").exists()
+
+    def _state(self) -> dict[str, float]:
+        return json.loads(self._file.read_text())
+
+    def enumerate_devices(self) -> list[object]:
+        return [] if self._state().get("gone") else [self]
+
+    def get_device_descriptor(self, dev: object) -> StandInUsb:
+        return self
+
+    idVendor, idProduct = 0x3564, 0xFF02
+
+    def open_device(self, dev: object) -> object:
+        return self
+
+    def close_device(self, dev_handle: object) -> None:
+        pass
+
+    def ctrl_transfer(self, dev_handle: object, bmRequestType: int, bRequest: int, wValue: int, wIndex: int,
+                      data: array.array[int], timeout: int) -> int:
+        with alone(self._file):
+            return self._answer(bmRequestType, bRequest, wValue, wIndex, data)
+
+    def _answer(self, bmRequestType: int, bRequest: int, wValue: int, wIndex: int, data: array.array[int]) -> int:
+        state = self._state()
+        if state.get("silent"):
+            raise OSError("[Errno 60] Operation timed out")
+        config = NO_CONTROLS if state.get("no_controls") else TINY3
+        if (bmRequestType, bRequest, wValue) == (0x80, 0x06, 0x0200):
+            answer = config[:len(data)]
+        elif wIndex != 0x0100:                      # camera terminal 1 of interface 0
+            raise OSError("[Errno 32] Pipe error")
+        elif bmRequestType == 0x21:
+            self._set(state, wValue >> 8, data.tobytes())
+            answer = data.tobytes()
+        elif bRequest == 0x81:
+            answer = self._now(state, wValue >> 8)
+        elif (bRequest, wValue >> 8) == (0x86, state.get("read_only")):
+            answer = b"\x01"                        # as the Tiny 3 says of its roll
+        else:
+            answer = bytes.fromhex(TINY3_SAYS[wValue >> 8][bRequest])
+        data[:len(answer)] = array.array("B", answer)
+        write_atomic(self._file, json.dumps(state), 0o644)
+        return len(answer)
+
+    def _now(self, state: dict[str, float], selector: int) -> bytes:
+        if selector != 0x0D:
+            return bytes.fromhex(TINY3_SAYS[selector][0x81]) if (key := f"{selector}") not in state else \
+                int(state[key]).to_bytes(len(TINY3_SAYS[selector][0x81]) // 2, "little")
+        if self._asleep(state):
+            return struct.pack("<ii", -81 * 3600, 0)
+        now = self._time()
+        for axis in ("pan", "tilt"):
+            if by := state.get(f"{axis}_by"):       # turned by speed
+                turned = by * max(0, now - max(state["at"], state["by_from"]))
+                state[axis] = max(-143, min(143, state[axis] + turned))
+                state[f"{axis}_to"] = state[axis]
+            left = state[f"{axis}_to"] - state[axis]
+            step = state["speed"] * (now - state["at"]) if state["speed"] else abs(left)
+            state[axis] += max(-step, min(step, left))
+        state["at"] = now
+        return struct.pack("<ii", round(state["pan"]) * 3600, round(state["tilt"]) * 3600)
+
+    def _set(self, state: dict[str, float], selector: int, data: bytes) -> None:
+        if selector not in (0x0D, 0x0E):
+            state[f"{selector}"] = int.from_bytes(data, "little")
+            return
+        if self._asleep(state):
+            return
+        self._now(state, 0x0D)
+        if selector == 0x0E:
+            pan, pan_speed, tilt, tilt_speed = struct.unpack("<bBbB", data)
+            if not state.get("held"):
+                state["pan_by"], state["tilt_by"] = pan * pan_speed * -1.5, tilt * tilt_speed * 0.78
+                state["by_from"] = self._time() + 0.1
+            return
+        for axis, raw in zip(("pan", "tilt"), struct.unpack("<ii", data)):
+            known, state[f"{axis}_sent"] = state[f"{axis}_sent"], raw / 3600
+            if raw / 3600 != known and not (axis == "tilt" and state["drops"]):
+                state[f"{axis}_to"] = raw / 3600 if axis == "pan" else max(-59, raw / 3600)
+        state["drops"] = max(0, state["drops"] - 1)
+
+
+def usb_state(pan: float = 30, tilt: float = 0, **more: float) -> str:
+    """The stand-in camera looking at PAN and TILT, as its file holds it."""
+    return json.dumps({"pan": pan, "tilt": tilt, "pan_to": pan, "tilt_to": tilt, "pan_sent": pan, "tilt_sent": tilt,
+                       "at": time.time(), "speed": 0, "drops": 0, **more})
+
+
+# What ffmpeg 9.1 lists on a Mac
+DEVICES: Final = """\
+[AVFoundation indev @ 0x1] AVFoundation video devices:
+[AVFoundation indev @ 0x1] [0] FaceTime HD Camera  [uid:0x1]
+[AVFoundation indev @ 0x1] [1] USB Camera VID:1133 PID:2449  [uid:0x2]
+[AVFoundation indev @ 0x1] [2] OBSBOT Tiny 3 StreamCamera  [uid:0x3] [serial:4]
+[AVFoundation indev @ 0x1] [3] Capture screen 0
+[AVFoundation indev @ 0x1] AVFoundation audio devices:
+[AVFoundation indev @ 0x1] [0] OBSBOT Tiny 3 Microphone  [uid:0x5]
+[AVFoundation indev @ 0x1] [1] Unknown USB Audio Device  [uid:0x6]
+[in#0 @ 0x2] Error opening input: Input/output error
+"""
+# `open -n -W <app> --args <job>` as macOS does it: the app's executable with the job
+FAKE_OPEN: Final = r"""
+[ "$1 $2 $4" = "-n -W --args" ] || exit 9
+app=$3
+shift 4
+exec "$app/Contents/MacOS/MyCamera" "$@"
+"""
+# ffmpeg with a camera. The picture it writes is where the camera looked when it was taken (usb.json).
+# From the file `how`: lag, seconds of sound before the first picture; dies, the picture after which
+# it ends by itself; mute, it never gets a picture; bad, it cannot open the camera; deaf, no TERM ends it
+FAKE_FFMPEG: Final = r"""
+case " $* " in
+*" -list_devices true "*) cat "$S/devices" >&2; exit 251 ;;
+esac
+lag=0 dies=0 mute= bad= deaf= size=640x480 prev=
+. "$S/how"
+for a; do
+	[ "$prev" = -video_size ] && size=$a
+	prev=$a
+done
+case " $* " in
+*" transpose="*) size=${size#*x}x${size%x*} ;;
+esac
+[ "$deaf" ] || trap 'echo "Exiting normally, received signal 15." >&2; touch "$S/told"; exit 255' TERM
+trap 'rm -f "$HOME/awake"' EXIT
+if [ "$bad" ]; then
+	cat "$S/bad" >&2
+	exit 251
+fi
+cat <&0 | sed 's/^/it reads: /' >&2
+[ -p "$a" ] && exec 4> "$a"             # as ffmpeg: waits for whoever reads it
+printf "Input #0, avfoundation, from 'x':\n  Duration: N/A, start: %s, bitrate: N/A\n" "$("$PYTHON" -I -S -c '
+import time
+print(time.clock_gettime(time.CLOCK_UPTIME_RAW))')" >&2
+printf "Output #0, x, to '%s':\n  Stream #0:0: Video: h264 (avc1 / 0x31637661), yuv420p, %s, q=2-31\n" "$a" "$size" >&2
+sleep "$lag"
+n=0
+while :; do
+	if [ ! "$mute" ]; then
+		: > "$HOME/awake"
+		n=$((n + 1))
+		if [ -p "$a" ]; then
+			echo "$(cat "$HOME/usb.json")" >&4 || { echo "Error muxing a packet: Broken pipe" >&2; exit 224; }
+		else
+			cp "$HOME/usb.json" "$a.tmp" && mv "$a.tmp" "$a"      # as -atomic_writing does
+		fi
+	fi
+	printf 'frame=%5d fps=0.0 q=-1.0 size=N/A time=00:00:00.00 bitrate=N/A\r' "$n" >&2
+	if [ "$dies" -gt 0 ] && [ "$n" -ge "$dies" ]; then
+		echo '[in#0/avfoundation @ 0x1] Error during demuxing: Input/output error' >&2
+		exit 1
+	fi
+	sleep 0.1
+done
+"""
+# ffplay: a picture a line, kept in `shown`. Its window is closed once `close` is there. In the file `how`:
+# blind, it cannot open one; stuck, no TERM ends it. After the last picture it stays, as ffplay does
+FAKE_FFPLAY: Final = r"""
+for a; do :; done
+blind= stuck=
+. "$S/how"
+if [ "$blind" ]; then
+	echo "Could not initialize SDL - The video driver did not add any displays" >&2
+	exit 1
+fi
+if [ "$stuck" ]; then trap '' INT TERM; else trap 'exit 123' INT TERM; fi
+exec 3< "$a"
+while [ ! -e "$S/close" ]; do
+	if read -r line <&3; then echo "$line" >> "$S/shown"; else sleep 0.1; fi
+done
+"""
+NIMBIE: Final = """
+[camera nimbie]
+picture   = macos
+device    = USB Camera VID:1133 PID:2449
+sound     = Unknown USB Audio Device
+size      = 1600x1200
+framerate = 5
+"""
+HOPPER: Final = Pose(30, -10, 0, "auto")
+
+
+@dataclass(frozen=True)
+class Run:
+    rc: int
+    out: str
+    err: str
+
+    def all(self) -> str:
+        return f"[{self.rc}] {self.out}{self.err}"
+
+
+def flat(text: str) -> str:
+    """TEXT on one line, one space between its words: how a line is broken depends on a path's length."""
+    return " ".join(text.split())
+
+
+class World:
+    """A test's own Mac: HOME, site file, config, state directory, programs, and the camera on USB."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.home, self.bin, self.farm = folder / "home", folder / "bin", folder / "default"
+        self.state = folder / "db" / user() / SCRIPT_NAME
+        for d in (self.home, self.bin, self.farm, self.state.parent):
+            d.mkdir(parents=True)
+        self.site = folder / "site.conf"
+        self.site.write_text(f'# the site\nDATA_BASE_DIR="{folder}/db"\nLOG_BASE_DIR="{folder}/log"\n'
+                             f'CONFIG_SEARCH_DIR="{self.farm}"\n')
+        self.conf = self.farm / f"{SCRIPT_NAME}.conf"
+        self.conf.write_text(DEFAULT_CONFIG + NIMBIE)
+        self.usb = self.home / "usb.json"
+        self.usb_is(usb_state())
+        (folder / "devices").write_text(DEVICES)
+        self.how("")
+        self.program("open", FAKE_OPEN)
+        self.program("codesign", "")
+        self.program("ffmpeg", FAKE_FFMPEG)
+        self.program("ffplay", FAKE_FFPLAY)
+        self.launcher = folder / "launcher"
+        self.tool(HERE)
+        self._venv()
+
+    def tool(self, folder: Path) -> None:
+        """The launcher of the tool in FOLDER, with this world's site file."""
+        self.launcher.write_text(f"import sys\nfrom pathlib import Path\nsys.path[:0] = [{os.fspath(folder)!r}]\n"
+                                 f"import my_camera\nmy_camera._site_conf = Path({os.fspath(self.site)!r})\n"
+                                 "my_camera.entry(__file__)\n")
+
+    def _venv(self) -> None:
+        """The tool's python environment as a first use leaves it, its usb package the stand-in."""
+        venv = self.home / ".python.venv" / SCRIPT_NAME
+        python = Path(os.path.realpath(sys.executable))
+        site = venv / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+        (site / "usb" / "backend").mkdir(parents=True)
+        (venv / "bin").mkdir()
+        (venv / "bin" / "python").symlink_to(python)
+        (venv / "pyvenv.cfg").write_text(f"home = {python.parent}\ninclude-system-site-packages = false\n")
+        (venv / "installed").write_text("pyusb\n")
+        for package in (site / "usb", site / "usb" / "backend"):
+            (package / "__init__.py").touch()
+        (site / "usb" / "backend" / "libusb1.py").write_text(
+            "from pathlib import Path\nimport my_camera\n\ndef get_backend():\n"
+            '    return my_camera.StandInUsb(Path.home() / "usb.json")\n')
+
+    def program(self, name: str, body: str) -> None:
+        file = self.bin / name
+        file.write_text(f"#!/bin/dash\nS={shlex.quote(os.fspath(self.folder))}\n"
+                        f"PYTHON={shlex.quote(sys.executable)}\n"
+                        f"printf '%s\\n' \"{name} $*\" >> \"$S/calls\"\n{body}")
+        file.chmod(0o755)
+
+    def how(self, text: str) -> None:
+        """How the stand-in ffmpeg behaves."""
+        (self.folder / "how").write_text(text + "\n")
+
+    def calls(self) -> str:
+        file = self.folder / "calls"
+        return file.read_text() if file.exists() else ""
+
+    def env(self) -> dict[str, str]:
+        return {"HOME": os.fspath(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "TMPDIR": os.fspath(self.folder),
+                "LANG": "en_US.UTF-8"}
+
+    def start(self, *args: str, **env: str) -> subprocess.Popen[str]:
+        """The tool, as it is started from a shell; in a session of its own, so that a test's Ctrl-C can
+        be sent to it and its command as a terminal does."""
+        return subprocess.Popen([sys.executable, "-I", "-S", os.fspath(self.launcher), *args], env={**self.env(), **env},
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                cwd=self.folder, start_new_session=True)
+
+    def run(self, *args: str, **env: str) -> Run:
+        p = self.start(*args, **env)
+        try:
+            out, err = p.communicate(timeout=100)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)        # its ffmpeg ends by itself then
+            raise
+        return Run(p.returncode, out, err)
+
+    def preset(self, label: str, pose: Pose, number: int = 1) -> None:
+        """One of the camera desk."""
+        OwnPresets(self.state / "presets" / "desk").save(Preset(number, label, pose))
+
+    def presets(self) -> list[str]:
+        """What the presets of the camera desk are called."""
+        return [str(preset) for preset in OwnPresets(self.state / "presets" / "desk").all()]
+
+    def usb_is(self, state: str) -> None:
+        """The stand-in USB camera is as STATE says, from now on."""
+        with alone(self.usb):
+            write_atomic(self.usb, state, 0o644)
+
+    def looks(self) -> dict[str, float]:
+        """Where the camera on USB looks: as the tool last heard it."""
+        return json.loads(self.usb.read_text())
+
+    def films(self) -> list[str]:
+        """The files below films/, by name."""
+        return sorted(f.name for f in (self.state / "films").rglob("*") if f.is_file() or f.is_fifo())
+
+    def film(self, ext: str) -> str:
+        """What the one film file with this extension holds; "": there is none."""
+        found = list((self.state / "films").rglob(f"*.{ext}"))
+        return found[0].read_text() if len(found) == 1 else ""
+
+
+class Checks:
+    """The checks of one test."""
+
+    def __init__(self) -> None:
+        self.failed: list[str] = []
+        self.passed = 0
+
+    def __call__(self, what: str, ok: object, seen: object = "") -> None:
+        if ok:
+            self.passed += 1
+        else:
+            self.failed.append(f"{what} -- seen: {seen}" if seen != "" else what)
+
+    def has(self, what: str, wanted: str, seen: str) -> None:
+        """SEEN holds the words of WANTED, however its lines are broken."""
+        self(what, flat(wanted) in flat(seen), seen)
+
+
+# ---- the config ----------------------------------------------------------------------------------
+
+def t_config_kinds(w: World, check: Checks) -> None:
+    w.conf.write_text(DEFAULT_CONFIG.replace("picture   = macos", "picture = nope"))
+    r = w.run("list")
+    check("an unknown kind stops the run", r.rc == 2 and r.out == "", r.all())
+    check.has("...naming the kinds there are", "ERROR 020 [2]: [camera desk] picture = nope: it takes a kind of "
+              "picture there is: macos, rtsp", r.err)
+    w.conf.write_text(DEFAULT_CONFIG.replace("picture   = macos", "picture = ../macos"))
+    check.has("a kind is a name, never a path", "ERROR 020 [2]: [camera desk] picture = ../macos:", w.run("list").err)
+    w.conf.write_text(DEFAULT_CONFIG.replace("control   = uvc", "control = rtsp"))
+    check.has("...a control's kinds are its own", "a kind of control there is: instar, uvc", w.run("list").err)
+
+
+def t_config_layers(w: World, check: Checks) -> None:
+    w.conf.write_text("[my-camera]\ndefault = nimbie\n[camera desk]\nrotate =\n" + NIMBIE)
+    (w.farm / "my-camera.conf.GLOBAL").write_text(DEFAULT_CONFIG + "[camera hall]\npicture = macos\ndevice = FaceTime\n")
+    r = w.run("list", "-V")
+    names = re.findall(r"(?m)^(\w+) .*(?:yes|no) ", r.out)
+    check("the common file's cameras and this Mac's own are all there", names == ["desk", "hall", "nimbie"], r.all())
+    check.has("a key of this Mac's own wins, the others stay", "desk yes 1920x1080 30 fps pan tilt zoom focus", r.out)
+    check.has("...the default too", "nimbie * yes", r.out)
+    check.has("-V names both, in the order they are read", f"config: {w.farm}/my-camera.conf.GLOBAL, {w.conf}", r.out)
+    (w.farm / "my-camera.conf.GLOBAL").unlink()
+    (w.folder / "global").mkdir()
+    (w.folder / "global" / "c").write_text(DEFAULT_CONFIG)
+    w.conf.rename(w.farm / "my-camera")
+    w.conf.symlink_to(w.folder / "global" / "c")
+    check.has("under the plain name, the file a link finds in the common tree is the common one", "nimbie * yes",
+              w.run("list").out)
+
+
+def t_config_search(w: World, check: Checks) -> None:
+    one = "[camera {}]\npicture = macos\ndevice = FaceTime\n"
+    home, named, by_env = w.home / ".my-camera.conf", w.folder / "named", w.folder / "env"
+    for file, name in ((home, "home"), (named, "named"), (by_env, "env")):
+        file.write_text(one.format(name))
+    check.has("the site's directory comes before HOME", "desk *", w.run("list").out)
+    w.conf.unlink()
+    check.has("...then HOME's", "home * yes", w.run("list").out)
+    (w.home / ".my-camera.conf.GLOBAL").write_text(one.format("never"))
+    check("a .GLOBAL is read in the site's directory only", "never" not in w.run("list").out)
+    check.has("--config goes before the search", "named * yes", w.run("list", f"--config={named}").out)
+    check.has("$MY_CAMERA_CONFIG before all", "env * yes",
+              w.run("--config", os.fspath(named), "list", MY_CAMERA_CONFIG=os.fspath(by_env)).out)
+    check.has("a named file that is not there is an error", "ERROR 008 [2]: --config: there is no /none",
+              w.run("--config", "/none", "list").err)
+    home.unlink()
+    r = w.run("list")
+    check("no config: an error", r.rc == 1, r.all())
+    check.has("...offering where to write one", f"ERROR 007 [1]: no config: which cameras there are is yours to say. "
+              f"Write one, most common place first: - my-camera --create-config > /etc/my-camera.conf "
+              f"- my-camera --create-config > {home}", r.err)
+    w.site.write_text(w.site.read_text() + 'CONFIG_OFFER_DIR="/site/etc"\nCONFIG_OFFER_NOTE="linked nightly"\n')
+    check.has("...the site's own place first, with its note",
+              "place first: - my-camera --create-config > /site/etc/my-camera.conf (linked nightly)", w.run("list").err)
+
+
+def t_config_errors(w: World, check: Checks) -> None:
+    def said(text: str) -> str:
+        w.conf.write_text(text)
+        return w.run("list").all()
+    for what, text, wanted in (
+            ("a key no module asks for", DEFAULT_CONFIG + "sise = 4\n", "019 [2]: [camera desk] sise: no such key"),
+            ("a key of [my-camera]", "[my-camera]\nfilm = x\n", "014 [2]: [my-camera] film: no such key"),
+            ("a section of another name", "[kamera x]\n", "013 [2]: [kamera x]: a section is"),
+            ("a camera's name", "[camera a/b]\n", "013 [2]: [camera a/b]: a section is"),
+            ("no camera", "[my-camera]\n", "015 [2]: no [camera <name>] section"),
+            ("a default that is no camera", DEFAULT_CONFIG.replace("= desk", "= x"), "016 [2]: [my-camera] default = x"),
+            ("a rotation", DEFAULT_CONFIG.replace("= 90 ", "= 45 "), "017 [2]: [camera desk] rotate = 45: it takes 90"),
+            ("no device", "[camera x]\npicture = macos\n", "024 [2]: [camera x] needs device = the beginning of a name"),
+            ("a size", DEFAULT_CONFIG.replace("1920x1080", "1080p"), "025 [2]: [camera desk] size = 1080p"),
+            ("a framerate", DEFAULT_CONFIG.replace("= 30", "= 0"), "026 [2]: [camera desk] framerate = 0"),
+            ("bounds the wrong way round", DEFAULT_CONFIG.replace("tilt      = ", "tilt = 60 to -60, top"),
+             "077 [2]: [camera desk] tilt = 60 to -60, top: it takes <low> to <high>"),
+            ("bounds to no edge", DEFAULT_CONFIG.replace("pan       = ", "pan = -80 to 80, up"), "077 [2]: [camera desk] pan"),
+            ("a USB address", DEFAULT_CONFIG.replace("3564:ff02", "obsbot"), "029 [2]: [camera desk] usb = obsbot"),
+            ("a login in the stream's address", "[camera x]\npicture = rtsp\nurl = rtsp://me:s/cr@et@192.0.2.20/11\n",
+             "086 [2]: [camera x] url = rtsp://***@192.0.2.20/11: it takes rtsp://<camera>"),
+            ("...in the camera's", "[camera x]\npicture = rtsp\nurl = rtsp://192.0.2.20/11\ncontrol = instar\nweb = http://me:x@192.0.2.20\n",
+             "080 [2]: [camera x] web = http://***@192.0.2.20: it takes http://<camera>"),
+            ("a second camera of the name", DEFAULT_CONFIG + "[camera DESK]\npicture = macos\ndevice = x\n", "071 [2]"),
+            ("a films directory without its beginning", "[my-camera]\nfilms = x\n" + NIMBIE, "072 [2]: [my-camera] films = x"),
+            ("no config text at all", "desk\n", "011 [2]: File contains no section headers")):
+        check.has(f"{what} is refused", f"[2] ERROR {wanted}", said(text))
+    check("...and nothing else is said of a camera", "ffmpeg" not in w.calls(), w.calls())
+
+
+def t_site_conf(w: World, check: Checks) -> None:
+    w.site.write_text("DATA_BASE_DIR=/x\n")
+    check.has("a line that is not KEY=\"value\" is an error", f"ERROR 005 [1]: {w.site}:1:", w.run("list").err)
+    w.site.unlink()
+    w.site.symlink_to("/nowhere/site.conf")
+    check.has("a link to nothing is an error", "ERROR 003 [1]: cannot read", w.run("list").err)
+    w.site.unlink()
+    check("no site file: the neutral place", w.run("list", "--config", os.fspath(w.conf)).rc == 0
+          and Site().state() == Path("/var/db", user(), "my-camera"), Site().state())
+    base = w.folder / "none"
+    w.site.write_text(f'DATA_BASE_DIR="{base}"\n')
+    r = w.run("--config", os.fspath(w.conf), "save", "x")
+    check.has("a state directory that cannot be made: the command that makes its parent", f"ERROR 006 [1]: cannot make "
+              f"{base}/{user()}/my-camera (No such file or directory): films and presets are kept there - as root: install "
+              f"-d -m 700 -o {user()} {base}/{user()}", r.err)
+
+
+# ---- turning -------------------------------------------------------------------------------------
+
+class Turner:
+    """A stand-in Control on a clock of its own, so that its seconds take none: it turns at SPEED degrees
+    a second, DELAY after it is told; ignores the tilt of the first DROPS moves; never rests when
+    RESTLESS; does not say where it looks on BLIND axes."""
+
+    def __init__(self, pose: Pose, speed: float = 40, delay: float = 0, drops: int = 0, restless: bool = False,
+                 blind: Sequence[Axis] = ()) -> None:
+        self.time, self.moves = 0.0, list[Pose]()
+        self._at, self._to, self._start = pose, pose, 0.0
+        self._speed, self._delay, self._drops, self._restless, self._blind = speed, delay, drops, restless, blind
+
+    def monotonic(self) -> float:
+        return self.time
+
+    def sleep(self, seconds: float, /) -> None:
+        self.time += seconds
+
+    def ranges(self) -> dict[Axis, Range]:
+        return {axis: Range(-180, 180, "") for axis in AXES}
+
+    def others(self) -> str:
+        return "somebody else"
+
+    def presets(self) -> None:
+        return None
+
+    def pose(self) -> Pose:
+        if self._restless:
+            return Pose(pan=self.time * 5)
+        step = self._speed * max(0.0, self.time - self._start)
+        now = {axis: value if isinstance(value, str) or isinstance(was := self._at.values()[axis], str)
+               else was + max(-step, min(step, value - was)) for axis, value in self._to.values().items()}
+        return only(pose_from(now), set(AXES) - set(self._blind))
+
+    def move(self, to: Pose) -> None:
+        self.moves.append(to)
+        blind, self._blind = self._blind, ()
+        self._at = self.pose()
+        self._blind = blind
+        tilt = self._at.tilt if len(self.moves) <= self._drops or to.tilt is None else to.tilt
+        self._to = dataclasses.replace(self._at, **{**to.values(), "tilt": tilt})
+        if self.time >= self._start:            # else it has not even begun the last one
+            self._start = self.time + self._delay
+
+    def correct(self, to: Pose) -> None:
+        self.move(to)
+
+
+def t_arrive_slowly(w: World, check: Checks) -> None:
+    c = Turner(Pose(-50, 0), speed=20)
+    look = arrive(c, Pose(30, 10), c)
+    check("it is waited for: 80 degrees at 20 a second", look.still and look.pose == Pose(30, 10), look)
+    check("...told once", len(c.moves) == 1, c.moves)
+    check("...and timed until it got there, not until that was sure", 4 <= look.took <= 4.4, look)
+    c = Turner(Pose(0, 0), speed=40)
+    look = arrive(c, Pose(pan=20), c)
+    check("an axis that is not named is not turned", look.pose == Pose(20, 0) and c.moves == [Pose(pan=20)], c.moves)
+
+
+def t_arrive_late_start(w: World, check: Checks) -> None:
+    c = Turner(Pose(0, 0), delay=1.5)
+    look = arrive(c, Pose(40, 0), c)
+    check("one that stands still before it starts is not taken for arrived", look.pose == Pose(40, 0), look)
+
+
+def t_arrive_dropped_tilt(w: World, check: Checks) -> None:
+    c = Turner(Pose(0, 30), drops=1)            # as the Tiny 3: sent 20 and 30 more, the tilt fell short
+    look = arrive(c, Pose(20, -10), c)
+    check("a tilt that got lost is sent again", look.pose == Pose(20, -10) and len(c.moves) == 2, (look, c.moves))
+    c = Turner(Pose(0, 30), drops=9)
+    look = arrive(c, Pose(20, -10), c)
+    check("...five times at most", look.still and look.pose == Pose(20, 30) and len(c.moves) == 6, (look, c.moves))
+    check("...and the tilt is what did not arrive", apart(look.pose, Pose(20, -10)) == ["tilt"], look)
+
+
+def t_arrive_already_there(w: World, check: Checks) -> None:
+    c = Turner(Pose(20, -90, 0, "auto"))
+    look = arrive(c, Pose(20, -90, 0, "auto"), c)
+    check("one that is there already is told nothing", look.still and c.moves == [], c.moves)
+    look = arrive(c, Pose(40, -90, 0, "auto"), c)
+    check("...one that has to turn, only the axis that does", look.pose.pan == 40 and c.moves == [Pose(pan=40)], c.moves)
+
+
+def t_arrive_never_still(w: World, check: Checks) -> None:
+    c = Turner(Pose(0, 0), restless=True)
+    look = arrive(c, Pose(20, 0), c)
+    check("one that never rests is given up after 30 s", not look.still and 30 <= c.time < 31, (look, c.time))
+    look = settle(c, 10, c)
+    check("settle gives up at its own limit", not look.still and 40 <= c.time < 41.5, (look, c.time))
+
+
+def t_arrive_blind(w: World, check: Checks) -> None:
+    c = Turner(Pose(0, 0, 0, "auto"), blind=("zoom",), drops=1)
+    look = arrive(c, Pose(20, 10, 50), c)
+    check("an axis it cannot read back does not keep it from arriving", look.still and look.pose.pan == 20, look)
+    check("...and is sent once, the one that got lost again", c.moves == [Pose(20, 10, 50), Pose(tilt=10)], c.moves)
+    check("near is within 1", apart(Pose(29, -9.2), Pose(30, -10)) == [] and apart(Pose(28.9), Pose(30)) == ["pan"])
+    check("a focus of its own is no number", apart(Pose(focus="auto"), Pose(focus=50)) == ["focus"])
+
+
+# ---- the cameras' modules ------------------------------------------------------------------------
+
+def t_usb_stand_in(w: World, check: Checks) -> None:
+    """2026-12-23 02:28: `live angles` failed, the drawing still at tilt -93 20 s after the test had set -50: a request
+    that was being answered meanwhile had written the old state over it."""
+    from_test = threading.Thread(target=w.usb_is, args=(usb_state(-1, -50),))
+
+    def meanwhile() -> float:
+        if not from_test.ident:
+            from_test.start()
+            from_test.join(0.3)
+        return time.time()
+    StandInUsb(w.usb, meanwhile).ctrl_transfer(None, 0xA1, 0x81, 0x0D00, 0x0100, array.array("B", bytes(8)), 0)
+    from_test.join()
+    check("what a test sets while a request is answered is kept", w.looks()["tilt"] == -50, w.looks())
+
+
+def t_uvc_reads(w: World, check: Checks) -> None:
+    import control_uvc
+    section = Section("desk", {"usb": "3564:FF02"}, w.state)
+    c = control_uvc.Uvc(section, lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
+    terminal = control_uvc.camera_terminal(TINY3)
+    check("the Tiny 3's camera terminal is found in its descriptor", terminal == control_uvc.Terminal(0, 1, 0x023E3A),
+          terminal)
+    check("its ranges are the ones it answers, in degrees", c.ranges() == {
+        "pan": Range(-130, 130, ""), "tilt": Range(-90, 90, ""), "zoom": Range(0, 100, ""),
+        "focus": Range(0, 100, "", auto=True)}, c.ranges())
+    check("the recorded 108000 is 30 degrees", TINY3_SAYS[0x0D][0x81][:8] == "e0a50100" and c.pose() == HOPPER_NOW, c.pose())
+    w.usb_is(usb_state(read_only=0x0B))
+    c = control_uvc.Uvc(section, lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
+    check("what it lists and does not let be set is no axis", list(c.ranges()) == ["pan", "tilt", "focus"], c.ranges())
+    w.usb_is(usb_state(no_controls=1))
+    c = control_uvc.Uvc(section, lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
+    check("a camera that lists no control has no axis", c.ranges() == {} and c.pose() == Pose(), c.ranges())
+
+
+def t_uvc_moves(w: World, check: Checks) -> None:
+    import control_uvc
+    c = control_uvc.Uvc(Section("desk", {"usb": "3564:ff02"}, w.state),
+                        lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
+    c.move(Pose(pan=-20))
+    check("a turn of the pan alone leaves the tilt", c.pose() == Pose(-20, 0, 0, "auto"), c.pose())
+    c.move(Pose(tilt=-10.5, zoom=40))
+    check("...of the tilt alone the pan", c.pose() == Pose(-20, -10, 40, "auto"), c.pose())
+    c.move(Pose(focus=50))
+    check("a focus by number switches its own off", c.pose().focus == 50, c.pose())
+    c.move(Pose(focus="auto"))
+    check("...and auto on again", c.pose() == Pose(-20, -10, 40, "auto"), c.pose())
+
+
+class LateClock:
+    """A clock of its own, so that its seconds take none; each sleep ends LATE seconds after it should,
+    as it does on a busy machine."""
+
+    def __init__(self, late: float) -> None:
+        self.now, self._late = time.time(), late
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float, /) -> None:
+        self.now += seconds + self._late
+
+
+def t_uvc_by_speed(w: World, check: Checks) -> None:
+    import control_uvc
+    def camera(late: float = 0, **more: float) -> tuple[control_uvc.Uvc, LateClock]:
+        clock = LateClock(late)
+        w.usb_is(usb_state(2, 0, **more))
+        return control_uvc.Uvc(Section("desk", {"usb": "3564:ff02"}, w.state),
+                               lambda: cast(control_uvc.Backend, StandInUsb(w.usb, clock.monotonic)), clock), clock
+    c, clock = camera()
+    c.move(Pose(tilt=-90))
+    check("an angle takes the Tiny 3 to tilt -59 and no further", c.pose().tilt == -59, c.pose())
+    look = arrive(c, Pose(-6, -90), clock)
+    check("...by speed it gets to look straight down", look.still and apart(look.pose, Pose(-6, -90)) == [], look)
+    c.correct(Pose(pan=-20))
+    before = c.pose()
+    clock.sleep(0.3)
+    check("...and is stopped after every push", c.pose() == before, (before, c.pose()))
+    for late in (0.04, 0.08, 0.15):         # macado, in a suite run by the daemon: tilt -92 after 9 s
+        c, clock = camera(late)
+        look = arrive(c, Pose(-6, -90), clock)
+        check(f"...also when each push ends {late} s late", look.still and apart(look.pose, Pose(-6, -90)) == [], look)
+    c, clock = camera(read_only=0x0E)
+    look = arrive(c, Pose(20, -30), clock)
+    check("a camera without speeds is sent the angle", look.pose == Pose(20, -30, 0, "auto"), look)
+
+
+def t_uvc_errors(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(gone=1))
+    check.has("a camera that is not on USB", "ERROR 033 [1]: desk: no USB device 3564:ff02 - plugged in? -- else name "
+              "it in [camera desk] usb", w.run("aim", "pan=1").all())
+    w.usb_is(usb_state(silent=1))
+    r = w.run("aim", "pan=1")
+    check.has("one that does not answer", "[1] ERROR 034 [1]: desk: USB device 3564:ff02 does not answer: [Errno 60] "
+              "Operation timed out - unplugged, or held by another program?", r.all())
+    r = w.run("list")
+    check.has("...is in the list all the same", "desk * ? 1080x1920 30 fps ? ?", r.out)
+    check.has("...the reason after it", "WARNING: desk: USB device 3564:ff02 does not answer", r.err)
+    check("...and the list is done", r.rc == 0, r.rc)
+    backend = w.home / ".python.venv" / SCRIPT_NAME / "lib"
+    next(backend.rglob("libusb1.py")).write_text("def get_backend():\n    return None\n")
+    check.has("no libusb: the error names what brings it", "ERROR 032 [1]: desk: pyusb finds no libusb, which turns a "
+              "camera over USB - brew install libusb", w.run("save", "x").all())
+
+
+HOPPER_NOW: Final = Pose(30, 0, 0, "auto")      # where the recorded Tiny 3 looked
+
+
+def t_mac_app(w: World, check: Checks) -> None:
+    w.program("codesign", 'exec /usr/bin/codesign "$@"\n')
+    app = w.state / "MyCamera.app"
+    r = w.run("still", "nimbie")
+    check.has("a first still builds the app and says so", f"built {app} (Info.plist missing; MyCamera missing; signed ad "
+              "hoc)", r.all())
+    plist = (app / "Contents" / "Info.plist").read_text()
+    check("it asks for camera and microphone",
+          "NSCameraUsageDescription" in plist and "NSMicrophoneUsageDescription" in plist, plist)
+    def signed() -> int:
+        return subprocess.run(["/usr/bin/codesign", "-v", os.fspath(app)], capture_output=True, check=False).returncode
+    check("its signature holds", signed() == 0)
+    check("a second still builds nothing", "built" not in w.run("still", "nimbie").all())
+    (app / "Contents" / "Info.plist").write_text(plist + "<!-- edited -->\n")
+    check.has("an app that differs is built again", "(Info.plist differs; signed ad hoc)", w.run("still", "nimbie").out)
+    check("...and signed", signed() == 0)
+    subprocess.run(["/usr/bin/codesign", "--remove-signature", os.fspath(app)], check=False, capture_output=True)
+    check.has("...so is one whose signature is gone", "(codesign -v [1]:", w.run("still", "nimbie").out)
+
+
+def t_mac_devices(w: World, check: Checks) -> None:
+    import picture_macos
+    found = picture_macos.devices_in(DEVICES)
+    check("the names ffmpeg lists, without what it says behind them", found == picture_macos.Devices(
+        ("FaceTime HD Camera", "USB Camera VID:1133 PID:2449", "OBSBOT Tiny 3 StreamCamera", "Capture screen 0"),
+        ("OBSBOT Tiny 3 Microphone", "Unknown USB Audio Device")), found)
+    r = w.run("still", "nimbie")
+    check("a still", r.rc == 0, r.all())
+    check.has("a name goes to ffmpeg up to its first ':', which separates the sound there",
+              "-f avfoundation -framerate 5 -video_size 1600x1200 -pixel_format uyvy422 -i USB Camera VID:Unknown USB "
+              "Audio Device -r 5 -update 1 -atomic_writing 1 -q:v 2 -y", w.calls())
+    w.conf.write_text(f"[my-camera]\nfilms = {w.folder}/elsewhere\n[camera x]\npicture = macos\ndevice = FaceTime\n"
+                      "rotate = 180\n")
+    r = w.run("still")
+    check.has("no size, framerate and sound: none is asked for", "ffmpeg -nostdin -hide_banner -f avfoundation "
+              "-pixel_format uyvy422 -i FaceTime:none -vf hflip,vflip -r 5", w.calls())
+    check.has("films go where the config says", f"x: {w.folder}/elsewhere/", r.out)
+    w.conf.write_text("[camera x]\npicture = macos\ndevice = FaceTime\nsound = Tuba\n")
+    r = w.run("still")
+    check.has("a microphone that is not there is an error, and nothing is taken", 'ERROR 027 [1]: x: no microphone whose '
+              'name starts with "Tuba" - macOS lists: OBSBOT Tiny 3 Microphone, Unknown USB Audio Device', r.err)
+    (w.folder / "devices").write_text("dyld: Library not loaded\n")
+    check.has("an ffmpeg that lists nothing is no empty list", "ERROR 023 [1]: ffmpeg does not list this Mac's cameras "
+              "[251]: dyld: Library not loaded", w.run("still").err)
+    (w.bin / "ffmpeg").unlink()
+    check.has("no ffmpeg: the error says what brings it", "ERROR 001 [1]: ffmpeg is not on the PATH", w.run("still").err)
+
+
+NEW_PICTURE: Final = """\
+from my_camera import About, FilmJob
+
+class New:
+    def __init__(self, section):
+        self.secret = section.get("login")
+    def about(self):
+        return About("192.0.2.20", None, "")
+    def absent(self):
+        return None
+    def job(self):
+        return FilmJob(("-f", "concat", "-i", "pipe:0"), "rtsp://" + self.secret + "@192.0.2.20", (self.secret,), False,
+                       "none")
+
+def make(section):
+    return New(section)
+"""
+NEW_CONTROL: Final = """\
+from my_camera import Pose, Range
+
+class New:
+    def ranges(self):
+        return {"pan": Range(0, 100, "%"), "tilt": Range(0, 100, "%")}
+    def pose(self):
+        return Pose(20, 50)
+    def move(self, to):
+        pass
+    def correct(self, to):
+        self.move(to)
+    def others(self):
+        return "its park timer"
+    def presets(self):
+        return None
+
+def make(section):
+    return New()
+"""
+
+
+def t_new_kind(w: World, check: Checks) -> None:
+    folder = w.folder / "tool"
+    folder.mkdir()
+    for file in modules():
+        shutil.copy(file, folder)
+    (folder / "picture_new.py").write_text(NEW_PICTURE)
+    (folder / "control_new.py").write_text(NEW_CONTROL)
+    w.tool(folder)
+    w.conf.write_text("[camera entrance]\npicture = new\ncontrol = new\nlogin = me:s/cret\n")
+    r = w.run("list")
+    check.has("a file beside the others is a new kind of camera", "entrance * yes new pan tilt pan 20 % tilt 50 %", r.all())
+    r = w.run("film", "--", "sh", "-c", "exit 0")
+    check("...which films", r.rc == 0, r.all())
+    check.has("...by no app", "ran from about +", r.out)
+    check("...by no app", "open" not in w.calls(), w.calls())
+    check.has("what it hands to ffmpeg is on ffmpeg's standard input", "it reads: rtsp://***@192.0.2.20", w.film("log"))
+    r = w.run("aim", "pan=20", "tilt=80")
+    check.has("one that stands elsewhere did not arrive", "ERROR 018 [1]: entrance did not arrive: wanted tilt 80 %, it "
+              "stands at tilt 50 % - its park timer", r.err)
+    check("its login is in no file and on no command line", not [f for f in w.state.rglob("*") if f.is_file()
+          and "s/cret" in f.read_text(errors="replace")] and "s/cret" not in w.calls(), w.calls())
+    seen = [without(("me:s/cret",), x) for x in ("rtsp://me:s/cret@x", "me%3As%2Fcret", "me%3As/cret")]
+    check("...as written and percent-encoded", seen == ["rtsp://***@x", "***", "***"], seen)
+
+
+class StandInstar:
+    """An INSTAR IN-8415 at an address of this machine, as INSTAR documents it: `param.cgi` for one user, its
+    presets with their places. It turns at SPEED percent a second (0: at once). FAULT: `refused`, it takes no
+    login; `219`, it answers that to all; `strange`, it is another machine; `mute`, it never answers; `next`, it
+    keeps a preset under the next number; `pushed`, somebody turns it on from every preset."""
+    USER, PASSWORD = "viewer", "s/cr:et %41@"
+
+    def __init__(self, w: World, speed: float = 0) -> None:
+        import http.server
+        self.fault, self.asked = "", list[str]()
+        self.presets: dict[int, tuple[str, float, float]] = {1: ("door", 20, 50), 3: ("2", 70, 10)}
+        self._speed, self._from, self._to, self._since = speed, (20.0, 50.0), (20.0, 50.0), time.monotonic()
+        camera = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                status, text = camera._answer(self.path, self.headers.get("Authorization", ""))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(text.encode())
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.port = self._server.server_address[1]
+        w.conf.write_text(f"[camera entrance]\npicture = rtsp\nurl = rtsp://127.0.0.1:{self.port}/livestream/11\n"
+                          f"control = instar\nweb = http://127.0.0.1:{self.port}\n")
+        self.login = w.state / "logins" / "entrance"
+        self.login.parent.mkdir(parents=True)
+        self.login.write_text(f"{self.USER}:{self.PASSWORD}\n")
+        self.login.chmod(0o600)
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def looks(self) -> tuple[float, float]:
+        """Pan and tilt, now."""
+        gone = (time.monotonic() - self._since) * self._speed if self._speed else 100
+        pan, tilt = (a + max(-gone, min(gone, b - a)) for a, b in zip(self._from, self._to))
+        return pan, tilt
+
+    def turn(self, pan: float, tilt: float) -> None:
+        self._from, self._to, self._since = self.looks(), (pan, tilt), time.monotonic()
+
+    def _answer(self, path: str, login: str) -> tuple[int, str]:
+        self.asked.append(path)
+        if self.fault == "mute":
+            time.sleep(30)
+        if login != "Basic dmlld2VyOnMvY3I6ZXQgJTQxQA==" or self.fault == "refused":
+            return 401, "<html>401 Unauthorized</html>"
+        if self.fault == "strange":
+            return 200, "<html>a printer</html>"
+        asked = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(path).query, keep_blank_values=True))
+        said = {"cmd": asked["cmd"].lower()}
+        slot = int(asked.get("index", 0))
+        if self.fault.isdecimal():
+            return 200, f'cmd="{said["cmd"]}";\nresponse="{self.fault}";\n'
+        if asked["cmd"] == "getptzstate":
+            pan, tilt = (round(x) for x in self.looks())
+            at = next((n for n, (_, *place) in self.presets.items() if place == [pan, tilt]), -1)
+            said |= {"pan": f"{pan}", "tilt": f"{tilt}", "zoom": "-1", "focus": "-1", "index": f"{at}"}
+        elif asked["cmd"] == "gotoRelPosition":
+            pan, tilt = self.looks()
+            self.turn(float(asked.get("pan", pan)), float(asked.get("tilt", tilt)))
+        elif (asked["cmd"], asked["act"]) == ("getptzpreset", "goto"):
+            _, pan, tilt = self.presets[slot]
+            self.turn(pan + (9 if self.fault == "pushed" else 0), tilt)
+        elif (asked["cmd"], asked["act"]) == ("getptzpreset", "get"):
+            for n in range(1, 9):
+                said |= {f"set[{n}]": f"{int(n in self.presets)}", f"name[{n}]": self.presets[n][0] if n in self.presets else ""}
+        elif (asked["cmd"], asked["act"]) == ("setptzpreset", "set"):
+            pan, tilt = self.looks()
+            self.presets[slot + (self.fault == "next")] = asked["name"], round(pan), round(tilt)
+        else:
+            said["response"] = "204"
+        return 200, "".join(f'{key}="{value}";\n' for key, value in ({"response": "200"} | said).items())
+
+
+def t_instar(w: World, check: Checks) -> None:
+    camera = StandInstar(w, speed=60)
+    r = w.run("list")
+    check.has("an INSTAR says where it looks, in percent, and at which of its presets", "entrance * yes rtsp pan tilt "
+              "pan 20 % tilt 50 % (preset 1)", r.all())
+    r = w.run("list", "entrance")
+    check.has("its presets are the camera's, by the names its own page gives them", "can pan 0 to 100 %, tilt 0 to 100 % "
+              "presets in the camera itself, 1 to 8: its own page and app show the same 1 door 3 2", r.all())
+    r = w.run("aim", "tilt=80")
+    check("an angle turns that axis alone", r.rc == 0 and "/param.cgi?cmd=gotoRelPosition&tilt=80" in camera.asked, (r.all(), camera.asked))
+    check.has("...and is read back", "entrance: tilt 80 % [read back: 80;", r.out)
+    r = w.run("aim", "Door")
+    check.has("a preset is turned to by the camera itself, which says that it is there",
+              "entrance: pan 20 % tilt 50 % (preset 1 door) [read back: preset 1;", r.out)
+    check("...told once", sum("act=goto" in asked for asked in camera.asked) == 1, camera.asked)
+    r = w.run("aim", "2")
+    check.has("a label of digits, as INSTAR's page takes it, is found", "(preset 3 2) [read back: preset 3;", r.all())
+    camera.turn(30, 31)
+    time.sleep(1)
+    r = w.run("save", "tray")
+    check.has("a new label gets the camera's lowest free number", "entrance: preset 2 tray = pan 30 % tilt 31 %", r.all())
+    check("...and is in the camera, not in my-camera's files", camera.presets.get(2) == ("tray", 30, 31)
+          and not (w.state / "presets").exists(), camera.presets)
+    camera.turn(5, 5)
+    time.sleep(1)
+    check.has("at no preset, `list` names none", "looks at pan 5 % tilt 5 % can", w.run("list", "entrance").all())
+    r = w.run("aim", "2")
+    check.has("a number is a number before it is a label", "(preset 2 tray)", r.all())
+    camera.turn(40, 41)
+    r = w.run("save", "2")
+    check.has("one that is saved over keeps its label", "entrance: preset 2 tray = pan 40 % tilt 41 % (was: tray)", r.all())
+    r = w.run("film", "door", "--", "sh", "-c", "exit 0")
+    check("a film turns it first", r.rc == 0 and "(preset 1 door)" in r.out, r.all())
+    check.has("...and ffmpeg gets the address on its standard input", f"it reads: file 'rtsp://viewer:***@127.0.0.1:{camera.port}"
+              "/livestream/11'", w.film("log"))
+    r = w.run("-D", "list")
+    check.has("-D shows what the camera is asked and what it says", f"~~~ http://127.0.0.1:{camera.port}/param.cgi?cmd=getptzstate "
+              '~ HTTP 200: response="200"; cmd="getptzstate"; pan="20";', r.err)
+    told = "".join((*camera.asked, w.calls(), r.all(), *(f.read_text(errors="replace") for f in w.state.rglob("*")
+                                                       if f.is_file() and f != camera.login)))
+    check("its password is in no address, no output, no file and on no command line",
+          not re.search(r"cr:et|cr%3Aet|dmlld2Vy", told, re.IGNORECASE), told)
+    camera.close()
+
+
+def t_instar_is_not_there(w: World, check: Checks) -> None:
+    camera = StandInstar(w)
+    for fault, wanted in (("219", "ERROR 084 [1]: entrance: getptzstate: its user may not do that [response 219]"),
+                          ("299", "ERROR 084 [1]: entrance: getptzstate: it refused [response 299]"),
+                          ("refused", "ERROR 082 [1]: entrance: it does not take the login [HTTP 401]"),
+                          ("strange", "ERROR 083 [1]: entrance: 127.0.0.1 does not answer as an INSTAR does [HTTP 200]"),
+                          ("mute", "ERROR 081 [1]: entrance: 127.0.0.1 does not answer: timed out")):
+        camera.fault = fault
+        check.has(f"{fault}: said as what it is", wanted, w.run("aim", "pan=20").err)
+    r = w.run("diag", "complete", "aim")
+    check("a Tab offers the rest", "entrance:camera" in r.out and "pan=:" in r.out and r.err == "", r.all())
+    began = time.monotonic()
+    check("...and waits a second for a camera, no longer", soon(lambda: list[Preset]() if time.sleep(30) else []) == []
+          and time.monotonic() - began < 20, time.monotonic() - began)
+    camera.fault = "219"
+    check.has("a call that names no place says so, whatever the camera says", "[2] ERROR 051 [2]: aim: where to? a preset, or pan=<n> "
+              "tilt=<n> zoom=<n> focus=<n>|auto - presets of entrance: not known", w.run("aim", "entrance").all())
+    r = w.run("list", "entrance")
+    check.has("one that does not say its presets is listed all the same", "presets not known: in the camera itself", r.out)
+    check("...with a warning", r.rc == 0 and "WARNING: entrance: getptzstate: its user" in flat(r.err), r.all())
+    camera.fault = "pushed"
+    r = w.run("still", "2")
+    check.has("one that does not stay at its preset did not arrive, and nothing is taken", "ERROR 018 [1]: entrance did not "
+              "arrive: wanted preset 3, it stands at preset none - nothing was taken - its home, park or alarm position may, or "
+              "somebody on its own page or in its app - or two of its presets hold the same view", r.err)
+    camera.fault = "next"
+    r = w.run("save", "tray")
+    check.has("one that keeps it under another number is found out", "ERROR 085 [1]: entrance: it was told to keep preset 2 "
+              "tray, and has now: 1 door, 3 tray", r.err)
+    camera.fault = ""
+    camera.presets |= {n: (f"p{n}", 0, 0) for n in range(1, 9)}
+    camera.presets[5] = ("a:b c", 0, 0)
+    before = dict(camera.presets)
+    for name in ("tray", "9"):
+        r = w.run("save", name)
+        check.has(f"save {name}: no ninth", "ERROR 090 [2]: entrance keeps presets 1 to 8 only: nothing was saved - it has 1 p1,", r.err)
+    check("...and none was touched", camera.presets == before, camera.presets)
+    check("a name with a colon is one word on Tab", r"a\:b c:preset 5 of entrance" in w.run("diag", "complete", "aim").out)
+    for text, mode, wanted in ((None, 0, "ERROR 087 [1]: entrance: cannot read its login"), ("a:b\n", 0o644, "ERROR 088 [1]"),
+                               ("onlyme\n", 0o600, "ERROR 089 [1]"), ("a:b\nc:d\n", 0o600, "ERROR 089 [1]")):
+        camera.login.unlink()
+        if text is not None:
+            camera.login.write_text(text)
+            camera.login.chmod(mode)
+        r = w.run("aim", "pan=20")
+        check.has(f"a login file {text!r}, {mode:o}", wanted, r.err)
+        check("...what is in it is not shown", "onlyme" not in r.all() and "a:b" not in r.all(), r.all())
+        if text is None:
+            camera.login.touch()
+    camera.close()
+    r = w.run("list", "entrance")
+    check.has("switched off, it is not there", f"entrance: not there, rtsp://127.0.0.1:{camera.port}/livestream/11, its own size "
+              f"why 127.0.0.1:{camera.port} does not answer: Connection refused", r.all())
+    check("...which is no failure", r.rc == 0 and r.err == "", r.all())
+
+
+def t_instar_live_keys(w: World, check: Checks) -> None:
+    camera = StandInstar(w, speed=60)
+    w.conf.write_text(w.conf.read_text() + "pan = 10 to 90, left\n")
+    shown = read_config([w.conf], w.state).cameras[0].shown_ranges()
+    check("a range of the config is in the camera's percent", shown["pan"] == Range(10, 90, "%", to="left")
+          and shown["tilt"] == Range(0, 100, "%"), shown)
+    w.conf.write_text(w.conf.read_text().replace("90, left", "90, right"))
+    t = Terminal(w, "-V", "live")
+    check("live -V says the numbers this camera has", t.shows("1 to 8 recall a preset, s then 1 to 8 saves one"), t.seen())
+    check("...and shows its own presets", t.shows("presets: 1 door, 3 2"), t.seen())
+    t.type("3")
+    check("a number turns it there", t.shows("(preset 3 2) [read back: preset 3;"), t.seen())
+    t.type("\x1b[C")
+    check("a cursor key by 2 percent", wait_for(lambda: camera.looks() == (72, 10)), camera.looks())
+    t.type("s2tray\r")
+    check("s saves the view in the camera", t.shows("presets: 1 door, 2 tray, 3 2"), t.seen())
+    t.type("s9\x1b")
+    check("...which has no ninth", t.shows("nothing was saved"), t.seen())
+    camera.fault = "219"
+    t.type("s")
+    t.type("1")
+    check("a camera that refuses is a WARNING, and the picture stays", t.shows("WARNING: entrance: getptzpreset: its user may not do "
+          "that [response 219]"), t.seen())
+    camera.fault = ""
+    t.type("q")
+    check("q closes it", t.ended() == "ended [0] as it was", t.seen())
+    check("...and the preset is there", camera.presets.get(2) == ("tray", 72, 10) and 9 not in camera.presets, camera.presets)
+    camera.close()
+
+
+class StandInStream(threading.Thread):
+    """A network camera's RTSP port. It asks for a Digest login and refuses that too, noting in `login` whether it was
+    the right one; MUTE, it takes the connection and never says a word."""
+
+    def __init__(self, user_name: str, password: str, mute: bool) -> None:
+        super().__init__(daemon=True)
+        self._user, self._password, self._mute = user_name, password, mute
+        self.login = ""
+        self._socket = socket.create_server(("127.0.0.1", 0))
+        self.port = self._socket.getsockname()[1]
+        self.start()
+
+    def run(self) -> None:
+        while True:
+            talk, _ = self._socket.accept()
+            threading.Thread(target=self._talk, args=(talk,), daemon=True).start()
+
+    def _talk(self, talk: socket.socket) -> None:
+        def md5(text: str) -> str:
+            return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()
+        with talk, contextlib.suppress(OSError):
+            while asked := talk.recv(65536).decode():
+                if self._mute:
+                    time.sleep(60)
+                method, number = asked.split()[0], re.search(r"CSeq: *(\d+)", asked)
+                said = dict(re.findall(r'(\w+)="([^"]*)"', asked))
+                if "response" in said:
+                    ours = md5(f"{self._user}:cam:{self._password}"), "n1", md5(f"{method}:{said['uri']}")
+                    self.login = "right" if (said["username"], said["response"]) == (self._user, md5(":".join(ours))) else "wrong"
+                status = "200 OK" if method == "OPTIONS" else '401 Unauthorized\r\nWWW-Authenticate: Digest realm="cam", nonce="n1"'
+                talk.sendall(f"RTSP/1.0 {status}\r\nCSeq: {number[1] if number else 0}\r\nContent-Length: 0\r\n\r\n".encode())
+
+
+def t_rtsp_real_ffmpeg(w: World, check: Checks) -> None:
+    """2026-12-22: ffmpeg 9.1 prints the whole address, password included, when a camera refuses."""
+    if real_ffmpeg(w) is None:
+        return check("skipped: there is no ffmpeg", True)
+    w.tool(HERE)
+    login = w.state / "logins" / "gate"
+    login.parent.mkdir(parents=True)
+    login.write_text(f"{StandInstar.USER}:{StandInstar.PASSWORD}\n")
+    login.chmod(0o600)
+    for mute, wanted in ((False, "401 Unauthorized"), (True, "Operation timed out")):
+        stream = StandInStream(StandInstar.USER, StandInstar.PASSWORD, mute)
+        w.conf.write_text(f"[camera gate]\npicture = rtsp\nurl = rtsp://127.0.0.1:{stream.port}/livestream/11\n")
+        began = time.monotonic()
+        r = w.run("still")
+        log = w.film("log")
+        check("a camera that never answers is given up" if mute else "a refused login is said", r.rc == 1 and wanted in r.err + log,
+              (r.all(), log))
+        check("...in time", time.monotonic() - began < 40, time.monotonic() - began)
+        check("...the password in nothing that is shown or kept", "viewer:***@" in log and not re.search(
+            r"cr:et|cr%3Aet", r.all() + log, re.IGNORECASE), (r.all(), log))
+        check("...it got the right login" if not mute else "...none was sent", stream.login == ("" if mute else "right"), stream.login)
+        shutil.rmtree(w.state / "films")
+
+
+# ---- stills and films ----------------------------------------------------------------------------
+
+def t_still(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(-46, 20, speed=60))
+    w.preset("hopper", HOPPER)
+    r = w.run("still", "hopper")
+    check("a still", r.rc == 0 and r.err == "", r.all())
+    check("...is printed as the README has it", re.search(
+        rf"desk: {re.escape(os.fspath(w.state))}/films/\d{{4}}-\d\d-\d\d/\d{{6}}-desk\.jpg "
+        r"\(0 KB, 1080x1920, ffmpeg \[255\]\)$", flat(r.out)), r.out)
+    seen = json.loads(w.film("jpg"))
+    check("it shows what the camera saw once it had arrived", (seen["pan"], seen["tilt"]) == (30, -10), seen)
+    names = [name.split(".", 1)[1] for name in w.films()]
+    check("beside it only what ffmpeg said stays", names == ["jpg", "log"], names)
+    check.has("a rotation is ffmpeg's", "-i OBSBOT Tiny 3 StreamCamera:OBSBOT Tiny 3 Microphone -vf transpose=1 -r 5",
+              w.calls())
+
+
+def t_film_command(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(-46, 20, speed=60))
+    w.preset("hopper", HOPPER)
+    w.how("lag=1")
+    r = w.run("film", "Hopper", "--", "sh", "-c", 'cat "$HOME/usb.json" > seen; echo "its own: $1"; sleep 1; exit 3', "x",
+              "-V")
+    check("a film's exit status is its command's", r.rc == 3, r.all())
+    check("the command starts when the camera has arrived", json.loads((w.folder / "seen").read_text())["pan"] == 30)
+    lines = r.out.splitlines()
+    mine = lines.index("its own: -V") if "its own: -V" in lines else 0
+    check("what follows -- is the command's, options too, and it writes to this terminal", mine > 0, r.out)
+    check("the turn is said before it", re.search(r"desk: pan 30 tilt -10 zoom 0 focus auto \(preset 1 hopper\) \[read "
+          r"back: 30, -10, 0, auto; 1\.\d s\]$", flat("\n".join(lines[:mine]))), r.out)
+    said = re.search(r"desk: (\S+/\d{6}-desk\.mp4) \(0 KB, 1080x1920, ffmpeg \[255\]\) desk: `sh -c '.*' x -V` ran from "
+                     r"\+(\d+\.\d) s to \+(\d+\.\d) s of the film, rc 3$", flat("\n".join(lines[mine + 1:])))
+    check("the film and when in it the command ran, after it", said, r.out)
+    if said:
+        start, end = float(said.group(2)), float(said.group(3))
+        # the sound began 1 s before the first picture, the turn took 1.3 s and 1 s to be sure; the command took 1 s,
+        # between two times rounded to 0.1 s: 4.6 - 3.6 was less than 1 on 2026-12-23
+        check("...counted from where the film begins, its sound", 3.2 <= start <= 12 and 0.85 <= end - start <= 6, r.out)
+        check("...the film file is there", Path(said.group(1)).is_file())
+    check("the film ends 2 s after the command", re.search(r"frame=\s+\d+", w.film("log")), w.film("log"))
+    times = w.film("times")
+    check("<base>.times has the film, its start on the clock and the command", re.match(
+        r"film: .*\.mp4\nstart: \d{4}-\d\d-\d\dT[\d:.]+ \(as ffmpeg says\)\ncommand: sh -c .*\n`sh .* rc 3\n$", times), times)
+    check("no other file stays", [n.split(".", 1)[1] for n in w.films()] == ["log", "mp4", "times"], w.films())
+
+
+def t_film_seconds(w: World, check: Checks) -> None:
+    began = time.monotonic()
+    r = w.run("film", "nimbie", "--seconds", "1")
+    took = time.monotonic() - began
+    check("a film of 1 s", r.rc == 0 and r.err == "", r.all())
+    check("...takes that and 2 s more", took >= 3, took)
+    check.has("...with its size", "nimbie.mp4 (0 KB, 1600x1200, ffmpeg [255])", r.out)
+    check("...no command is said to have run", "ran from" not in r.out and "command" not in w.film("times"), r.out)
+    check.has("...with its sound, by the encoder that counts pictures at once", "-c:v libx264 -preset ultrafast -tune "
+              "zerolatency -crf 20 -pix_fmt yuv420p -c:a aac -b:a 96k -movflags +hybrid_fragmented", w.calls())
+    w.how("dies=5")
+    r = w.run("film", "nimbie", "--seconds", "30")
+    check("one that ends before its seconds are over failed", r.rc == 1 and "nimbie.mp4 (" in flat(r.out), r.all())
+    check.has("...and says so", "s, before its 30 s were over (ffmpeg [1]) - Error during demuxing: Input/output error",
+              r.err)
+
+
+def t_film_ends_early(w: World, check: Checks) -> None:
+    w.how("dies=15")
+    r = w.run("film", "nimbie", "--", "sh", "-c", "sleep 5; exit 5")
+    check("the exit status stays the command's", r.rc == 5, r.all())
+    said = re.search(r"WARNING: nimbie: the film ended at \+(\d\.\d) s, before `sh -c 'sleep 5; exit 5'` did "
+                     r"\(ffmpeg \[1\]\) - Error during demuxing: Input/output error$", flat(r.err))
+    check("a film that ended before its command is a WARNING", said, r.err)
+    check("...with the moment it ended, not the one it was seen", said and 1.4 <= float(said.group(1)) <= 4.6, r.err)
+    check("...and what there is of it is kept", "nimbie.mp4 (0 KB" in flat(r.out), r.out)
+
+
+def t_film_turned(w: World, check: Checks) -> None:
+    (w.folder / "turned").write_text(usb_state(60, 0))
+    r = w.run("film", "--", "cp", "turned", "home/usb.json")
+    check("a camera that turned during its film fails nothing", r.rc == 0 and "desk.mp4" in r.out, r.all())
+    check.has("...and is a WARNING", "WARNING: desk turned during the film: pan 30 -> 60 - its own tracking or gesture "
+              "control, or another program (OBSBOT Center?)", r.err)
+
+
+def t_film_not_arrived(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(-46, 20, drops=99, held=1))
+    w.preset("hopper", HOPPER)
+    r = w.run("film", "hopper", "--", "touch", "started")
+    check("a camera that did not arrive is an error", r.rc == 1, r.all())
+    check.has("...as the README has it", "ERROR 018 [1]: desk did not arrive: wanted tilt -10, it stands at tilt 20 "
+              "- `touch started` was not started - its own tracking or gesture control, or another program (OBSBOT "
+              "Center?)", r.err)
+    check("the command was not started", not (w.folder / "started").exists())
+    check("nothing is left of the film", w.films() == [], w.films())
+
+
+def t_film_unsettled(w: World, check: Checks) -> None:
+    w.usb_is(json.dumps({**json.loads(usb_state(-100, speed=6)), "pan_to": 100}))
+    r = w.run("film", "--seconds", "1")
+    check("a camera nobody turned and that does not rest is filmed all the same", r.rc == 0 and "desk.mp4" in r.out, r.all())
+    check.has("...with a WARNING", "WARNING: desk still turns after 10 s: taken all the same", r.err)
+
+
+def t_no_first_picture(w: World, check: Checks) -> None:
+    (w.folder / "bad").write_text(          # ffmpeg 9.1, asked for a size the Tiny 3 does not have
+        "[in#0 @ 0xa83018000] Selected pixel format (yuv420p) is not supported by the input device.\n"
+        "[in#0 @ 0xa83018000] Overriding selected pixel format to use uyvy422 instead.\n"
+        "[in#0 @ 0xa83018000] Selected video size (1600x1200) is not supported by the device.\n"
+        "[in#0 @ 0xa83018000] Supported modes:\n"
+        + "".join(f"[in#0 @ 0xa83018000]   {width}x360@[{fps}.000000 {fps}.000000]fps\n"
+                  for width in range(640, 660) for fps in (15, 30))
+        + "[in#0 @ 0xa82c18000] Error opening input: Input/output error\nError opening input file 1:2.\n")
+    w.how("bad=1")
+    r = w.run("film", "nimbie", "--", "touch", "started")
+    check.has("an ffmpeg that cannot open the camera: why, not the modes it lists", "ERROR 040 [1]: nimbie: no picture, "
+              "ffmpeg ended before the first one [251] - Selected video size (1600x1200) is not supported by the device. "
+              "- all ffmpeg said:", r.err)
+    check("the command was not started", r.rc == 1 and not (w.folder / "started").exists(), r.rc)
+    check("what ffmpeg said stays, nothing else", [n.split(".", 1)[1] for n in w.films()] == ["log"], w.films())
+    w.program("open", "echo 'LSOpenURLsWithRole() failed with error -10810' >&2; exit 1\n")
+    r = w.run("still", "nimbie")
+    check.has("an app macOS does not start", "ERROR 040 [1]: nimbie: no picture, ffmpeg ended before the first one [-] - "
+              "LSOpenURLsWithRole() failed with error -10810", r.err)
+
+
+def t_no_picture_in_time(w: World, check: Checks) -> None:
+    w.how("mute=1")
+    w.launcher.write_text(w.launcher.read_text().replace(
+        "my_camera.entry", "my_camera.SLOW_PICTURE = 1\nmy_camera.FIRST_PICTURE_LIMIT = 2\nmy_camera.entry"))
+    r = w.run("still", "nimbie")
+    check.has("a long wait is explained", "nimbie: waiting for its first picture -- a first film asks on this "
+              "Mac's screen to allow camera and microphone for MyCamera", r.out)
+    check.has("one that lasts is given up, saying where to look", "ERROR 041 [1]: nimbie: no picture after 2 s - all "
+              "ffmpeg said:", r.err)
+    check.has("...on the screen", "- does a dialog on this Mac's screen ask to allow the camera?", r.err)
+    check("...and ffmpeg is ended", "received signal 15" in w.film("log"), w.film("log"))
+
+
+def t_ends_before(w: World, check: Checks) -> None:
+    w.how("dies=3")
+    w.preset("hopper", HOPPER)
+    r = w.run("still", "nimbie")
+    check.has("a still whose ffmpeg ends too soon is none", "[1] built", r.all())
+    check.has("...with the reason", "ERROR 044 [1]: nimbie: ffmpeg ended before the still was taken [1] - Error during "
+              "demuxing: Input/output error", r.err)
+    r = w.run("film", "hopper", "--", "touch", "started")
+    check("a film that ended before its command", re.search(r"ERROR 045 \[1\]: desk: the film ended at \+0\.\d s, before "
+          r"`touch started` was started \(ffmpeg \[1\]\)", flat(r.err)) and r.rc == 1, r.all())
+    check("...the command is not started", not (w.folder / "started").exists())
+    check("of both only what ffmpeg said stays", {n.split(".", 1)[1] for n in w.films()} == {"log"}, w.films())
+
+
+def t_deaf_ffmpeg(w: World, check: Checks) -> None:
+    w.how("trap '' TERM\ndeaf=1")
+    w.launcher.write_text(w.launcher.read_text().replace("my_camera.entry", "my_camera.KILL_AFTER = 2\nmy_camera.entry"))
+    r = w.run("still", "nimbie")
+    check.has("an ffmpeg that does not end when told to is killed", "1600x1200, ffmpeg [137])", r.out)
+    check.has("...and the log says so", "ffmpeg hung 2 s after its TERM: killed", w.film("log"))
+
+
+def real_ffmpeg(w: World) -> str | None:
+    """Gives W the real ffmpeg and a camera x of its test picture, turned; its folder, None: there is none."""
+    found = next((d for d in ("/opt/homebrew/bin", "/usr/local/bin") if Path(d, "ffmpeg").exists()), None)
+    if found is None:
+        return None
+    w.program("ffmpeg", f'exec {found}/ffmpeg "$@"\n')
+    folder = w.folder / "tool"
+    folder.mkdir()
+    for file in modules():
+        shutil.copy(file, folder)
+    (folder / "picture_test.py").write_text(NEW_PICTURE.replace('"-f", "concat", "-i", "pipe:0"', (    # its own test picture
+        '"-re", "-f", "lavfi", "-i", "testsrc=s=64x48:r=5", "-re", "-f", "lavfi", "-i", "sine"')))
+    w.tool(folder)
+    w.conf.write_text("[camera x]\npicture = test\nrotate = 90\n")
+    return found
+
+
+def t_film_real_ffmpeg(w: World, check: Checks) -> None:
+    found = real_ffmpeg(w)
+    if found is None:
+        return check("skipped: there is no ffmpeg", True)
+    r = w.run("still")
+    jpg = next((w.state / "films").rglob("*.jpg"), None)
+    check("the real ffmpeg takes a still, turned", r.rc == 0 and re.search(r"jpg \(\d+ KB, 48x64, ffmpeg \[255\]\)", flat(r.out)),
+          r.all())
+    check("...a whole one", jpg and jpg.read_bytes()[:2] == b"\xff\xd8" and jpg.read_bytes()[-2:] == b"\xff\xd9")
+    r = w.run("film", "--seconds", "1")
+    check("...and films", r.rc == 0 and re.search(r"mp4 \(\d+ KB, 48x64, ffmpeg \[255\]\)", flat(r.out)), r.all())
+    mp4 = next((w.state / "films").rglob("*.mp4"), None)
+    check("...into a finished file, in one piece", mp4 and b"moov" in mp4.read_bytes() and b"moof" not in top_boxes(mp4),
+          mp4 and top_boxes(mp4))
+    # 2026-12-23, a film of 2 h 40 min over the DVD robot: "moov atom not found" for as long as it ran
+    p = w.start("film", "--seconds", "8")
+    now, picture = w.folder / "now.mp4", w.folder / "now.jpg"
+
+    def seen() -> bool:
+        """A picture can be taken out of the film as it stands on the disk now, as after a power cut."""
+        part = next((w.state / "films").rglob("*.part.mp4"), None)
+        if part is None:
+            return False
+        shutil.copy(part, now)
+        subprocess.run([f"{found}/ffmpeg", "-nostdin", "-v", "quiet", "-y", "-i", now, "-frames:v", "1", picture], check=False)
+        return picture.exists() and picture.stat().st_size > 0 and p.poll() is None
+    check("a film shows its pictures while it is made", wait_for(seen, 10), now.exists() and top_boxes(now))
+    out, err = p.communicate(timeout=60)
+    check("...and is finished all the same", p.returncode == 0 and "WARNING" not in err, (out, err))
+
+
+def top_boxes(mp4: Path) -> list[bytes]:
+    """The names of an MP4's parts, in order: `moof` is a piece of a film that is not whole."""
+    data, at, names = mp4.read_bytes(), 0, list[bytes]()
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at:at + 4], "big")
+        names.append(data[at + 4:at + 8])
+        at += int.from_bytes(data[at + 8:at + 16], "big") if size == 1 else size or len(data)
+    return names
+
+
+def t_live(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(-46, 20, speed=60))
+    w.preset("hopper", HOPPER)
+    log = w.folder / "log"
+    p = w.start("-D", os.fspath(log), "live", "hopper")
+    came = wait_for(lambda: log.exists() and "live, until its window is closed (q)" in log.read_text())
+    seen = len((w.folder / "shown").read_text().splitlines())
+    going = wait_for(lambda: len((w.folder / "shown").read_text().splitlines()) > seen + 3)
+    (w.folder / "close").touch()
+    out, err = p.communicate(timeout=60)
+    check("live shows the picture until its window is closed", came and going and p.returncode == 0, (p.returncode, out, err))
+    check.has("...having turned to the preset first", "(preset 1 hopper) [read back: 30, -10, 0, auto;", out)
+    shown = [json.loads(line) for line in (w.folder / "shown").read_text().splitlines()]
+    check("...which the window shows as well", shown[0]["pan"] < 0 and shown[-1]["pan"] == 30, (shown[0], shown[-1]))
+    check("nothing of it is kept", w.films() == [] and "WARNING" not in err, (w.films(), err))
+    check.has("the picture is turned, without sound, each one as it comes", "-vf transpose=1 -an -fps_mode passthrough", w.calls())
+    check.has("the window has the camera's name", "-window_title desk -- q closes it", w.calls())
+
+
+def t_live_fails(w: World, check: Checks) -> None:
+    w.how("blind=1")
+    r = w.run("live", "nimbie")
+    check.has("no window: what ffplay said", "[1] built", r.all())
+    check.has("...is the error", "ERROR 075 [1]: nimbie: ffplay cannot show the picture [1] - Could not initialize SDL - "
+              "The video driver did not add any displays", r.err)
+    check("...and nothing stays", w.films() == [], w.films())
+    w.how("dies=5")
+    r = w.run("live", "nimbie")
+    check.has("a picture that ends while its window is open", "ERROR 076 [1]: nimbie: the live picture ended (ffmpeg [1]) - "
+              "Error during demuxing: Input/output error", r.err)
+    check("...closes the window, and what ffmpeg said stays", [n.split(".", 1)[1] for n in w.films()] == ["log"], w.films())
+    (w.folder / "calls").unlink()
+    (w.bin / "ffplay").unlink()
+    check.has("no ffplay: what brings it", "[1] ERROR 001 [1]: ffplay is not on the PATH", w.run("live", "nimbie").all())
+    check("...and the camera is not opened", " -i USB" not in w.calls(), w.calls())
+
+
+OVER_THE_HOPPER: Final = DEFAULT_CONFIG.replace("pan       = ", "pan = -80 to 80, right").replace(
+    "tilt      = ", "tilt = -60 to 60, bottom")
+
+
+def t_live_angles(w: World, check: Checks) -> None:
+    """2026-12-23, a Tiny 3 on its side above a DVD loader, steered by hand to pan -1 tilt -93: "hard for me:
+    understand where the problematic degrees are (left right, up down ... when I look at the picture)"."""
+    from live_angles import GREEN, PLATE, RED, YELLOW, Drawing, draw, ends
+    pan, tilt = Range(-80, 80, "", to="right"), Range(-60, 60, "", to="bottom")
+    seen = [*ends("tilt", -93, tilt), *ends("pan", -1, pan)]
+    check("each edge of the picture has its own end, and how far that is", seen == [
+        ("top", "tilt -60", "33 past", RED), ("bottom", "tilt 60", "153 to go", GREEN),
+        ("left", "pan -80", "79 to go", GREEN), ("right", "pan 80", "81 to go", GREEN)], seen)
+    seen = [(far, colour) for _, _, far, colour in (*ends("tilt", -60, tilt), *ends("tilt", 51, tilt))]
+    check("an end is no trespass, near it is yellow", seen == [("0 to go", YELLOW), ("120 to go", GREEN),
+                                                               ("111 to go", GREEN), ("9 to go", YELLOW)], seen)
+    def dot(drawing: Drawing, x: int, y: int) -> tuple[int, ...]:
+        at = drawing.pam().index(b"ENDHDR\n") + 7 + 4 * (y * drawing.width + x)
+        return tuple(drawing.pam()[at:at + 4])
+    over = draw(Pose(-1, -93), {"pan": pan, "tilt": tilt}, 240, 320)
+    strips = [dot(over, *at) for at in ((120, 0), (120, 319), (0, 200), (239, 200))]
+    check("the strip at the edge it is past is red, the others are green", strips == [RED, GREEN, GREEN, GREEN], strips)
+    check("between them the picture is free", dot(over, 120, 200) == (0, 0, 0, 0), dot(over, 120, 200))
+    loose = draw(Pose(-1, -93), {"pan": Range(-130, 130, ""), "tilt": Range(-90, 90, "")}, 240, 320)
+    check("with no edges known no strip claims one", dot(loose, 120, 0) == (0, 0, 0, 0), dot(loose, 120, 0))
+    check("...and the ends stand below the angles", PLATE in {dot(loose, x, 45) for x in range(100, 140)})
+    w.conf.write_text(OVER_THE_HOPPER)
+    w.usb_is(usb_state(-1, -93))
+    log = w.folder / "log"
+    p = w.start("-D", os.fspath(log), "live")
+    came = wait_for(lambda: log.exists() and "live, until" in log.read_text())
+    w.usb_is(usb_state(-1, -50))
+    now = draw(Pose(-1, -50, 0, "auto"), {"pan": pan, "tilt": tilt}, 180, 320).pam()
+    def given() -> list[bytes]:
+        return [file.read_bytes() for file in w.folder.glob("tmp*/angles.pam")]
+    check("-V gives the window the drawing, and it follows the camera", came and wait_for(lambda: given() == [now], 20),
+          [d[:80] for d in given()])
+    w.usb_is(usb_state(-1, -50, silent=1))
+    mute = draw(None, {"pan": pan, "tilt": tilt}, 180, 320).pam()
+    check("a camera that does not answer keeps its window, which says so", wait_for(lambda: given() == [mute], 20))
+    w.usb_is(usb_state(-1, -50))
+    (w.folder / "close").touch()
+    out, err = p.communicate(timeout=60)
+    check("...until that is closed", p.returncode == 0, (p.returncode, out, err))
+    check.has("it lies over the picture", "/angles.pam:f=image2:format_opts='loop=1\\:framerate=10'", w.calls())
+    for file in ("calls", "close", "shown"):
+        (w.folder / file).unlink()
+    p = w.start("live")
+    came = wait_for(lambda: (w.folder / "shown").exists())
+    (w.folder / "close").touch()
+    p.communicate(timeout=60)
+    check("without -V the picture is left alone", came and p.returncode == 0 and "angles.pam" not in w.calls(), w.calls())
+    check("nothing of it stays", list(w.folder.glob("tmp*")) == [], list(w.folder.glob("tmp*")))
+
+
+def t_bounds(w: World, check: Checks) -> None:
+    """The config's pan and tilt colour what `live -V` shows. "please allow the range as the motor can do it",
+    "the colors that you have can stay as an orientation"."""
+    w.conf.write_text(OVER_THE_HOPPER)
+    check.has("list shows what the camera reports", "can pan -130 to 130, tilt -90 to 90, zoom 0 to 100", w.run("list", "desk").out)
+    r = w.run("aim", "tilt=-80")
+    check.has("an aim goes past them", "desk: tilt -80 [read back: -", r.all())
+    before = w.looks()["tilt_sent"]
+    check.has("...to what the camera reports", "[2] ERROR 022 [2]: desk: tilt -91 is outside -90 to 90 [as it reports]",
+              w.run("aim", "tilt=-91").all())
+    check("...which is told nothing beyond", w.looks()["tilt_sent"] == before)
+
+
+class Terminal:
+    """A terminal with a shell in it, which runs the tool with ARGS, then says how that ended, and whether the
+    terminal is set as it was. SHELL: how it runs it."""
+
+    def __init__(self, w: World, *args: str, shell: str = '"$@"') -> None:
+        self._master, own = pty.openpty()
+        script = f"trap : INT; was=$(stty -g); {shell}; echo \"ended [$?]\"; [ \"$was\" = \"$(stty -g)\" ] && echo as it was"
+        self._shell = subprocess.Popen(["/bin/dash", "-c", script, "sh", sys.executable, "-I", "-S", w.launcher, *args],
+                                       env=w.env(), stdin=own, stdout=own, stderr=own, cwd=w.folder, start_new_session=True,
+                                       preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
+        os.close(own)
+        self._seen = ""
+
+    def type(self, keys: str) -> None:
+        os.write(self._master, keys.encode())
+
+    def seen(self) -> str:
+        """All it has shown, on one line."""
+        with contextlib.suppress(OSError):                  # the shell has ended
+            while self._master >= 0 and select.select([self._master], [], [], 0)[0] and (more := os.read(self._master, 4096)):
+                self._seen += more.decode(errors="replace")
+        return flat(self._seen)
+
+    def shows(self, words: str, limit: float = 60) -> bool:
+        return wait_for(lambda: flat(words) in self.seen(), limit)
+
+    def ended(self, limit: float = 60) -> str:
+        """How the tool ended, and how it left the terminal; "": it did not."""
+        found = wait_for(lambda: [self.seen(), self._shell.poll()][1] is not None, limit) and re.search(
+            r"ended \[\d+\].*", self.seen())
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self._shell.pid, signal.SIGKILL)
+        self._shell.wait()
+        self.seen()
+        os.close(self._master)
+        self._master = -1
+        return found[0] if found else ""
+
+
+def t_keys(w: World, check: Checks) -> None:
+    from live_keys import NAME as FITS, Keys
+    master, own = pty.openpty()
+    with Keys(own) as keys:
+        def pressed(typed: str) -> list[str]:
+            os.write(master, typed.encode())
+            return [key for key in iter(lambda: keys.pressed(0.2), "")]
+        check("a cursor key held down is one that counts, what follows it is not lost",
+              (seen := pressed("\x1b[A" * 60 + "\x1bOB" + "s1")) == ["bottom", "s", "1"], seen)
+        check("each other key counts as often as it is pressed", (seen := pressed("11q")) == ["1", "1", "q"], seen)
+        check("a letter of two bytes is one", (seen := pressed("\u00e9")) == ["\u00e9"], seen)
+        for typed, wanted in (("ho/ p\x7fpper\r", "hopper"), ("\r", ""), ("x\x7f\x7f\r", ""), ("ab\x1b", None), ("a\x1b[Ab\n", "ab")):
+            os.write(master, typed.encode())
+            with contextlib.redirect_stdout(io.StringIO()):
+                seen = keys.answer("", FITS, lambda: False)
+            check(f"typed {typed!r}: {wanted!r}", seen == wanted, seen)
+        with contextlib.redirect_stdout(io.StringIO()):
+            check("a question ends with the window", keys.answer("", FITS, lambda: True) is None)
+    os.close(master)
+    os.close(own)
+
+
+def t_live_keys(w: World, check: Checks) -> None:
+    """2026-12-23: "can the preview also support cursor keys to move the camera", "s(ave) + NUMBER", "just NUMBER will
+    recall the preset", "asking for a label on save, ENTER there means no label, ESC means abort the save"."""
+    from live_angles import draw
+    w.conf.write_text(OVER_THE_HOPPER)
+    w.usb_is(usb_state(0, -93))
+    t = Terminal(w, "-V", "live")
+    check("it says its keys, and the presets", t.shows("in this terminal: cursor keys turn it, 1 to 9 recall a preset, s then 1 to 9 "
+          "saves one, q closes presets: none"), t.seen())
+    t.type("s1hopper\r")
+    check("s, a number and a label save the view, past the range too", t.shows(
+        "save this view as 1 to 9 (Esc: do not save): 1 its label: letters, digits, _ . - (Return: none, Esc: do not save): "
+        "hopper desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto presets: 1 hopper"), t.seen())
+    for key, axis, way in (("D", "pan", -1), ("C", "pan", 1), ("B", "tilt", 1), ("A", "tilt", -1)):
+        was = w.looks()[axis]
+        t.type(f"\x1b[{key}")
+        check(f"ESC [ {key} turns the view that way", wait_for(lambda: (w.looks()[axis] - was) * way > 0.5, 20), (was, w.looks()))
+        wait_for(lambda: not w.looks().get(f"{axis}_by"))
+    was = w.looks()["tilt"]
+    t.type("\x1b[B" * 60)
+    check("a cursor key held down turns it", wait_for(lambda: w.looks()["tilt"] > was + 1, 20), w.looks())
+    time.sleep(1.5)
+    at = w.looks()["tilt"]
+    time.sleep(0.5)
+    check("...and no longer once it is let go", w.looks()["tilt"] == at < was + 40, (was, at, w.looks()))
+    away = wait_for(lambda: t.type("\x1b[B") or w.looks()["tilt"] > -70)
+    t.type("1")
+    check("its number turns back to it", away and t.shows("desk: pan 0 tilt -93 zoom 0 focus auto (preset 1 hopper) [read back:"), t.seen())
+    check("...which is where it looks", abs(w.looks()["tilt"] + 93) <= 1.5 and abs(w.looks()["pan"]) <= 1.5, w.looks())
+    t.type("s2wall\x1b")
+    check("Esc at the label: nothing is saved", t.shows("wall nothing was saved") and w.presets() == ["1 hopper"], t.seen())
+    t.type("s\x1b")
+    check("...at the number too", t.shows("(Esc: do not save): nothing was saved") and w.presets() == ["1 hopper"], t.seen())
+    t.type("s2\r")
+    check("Return alone: no label", t.shows("presets: 1 hopper, 2") and w.presets() == ["1 hopper", "2"], t.seen())
+    now = lambda: draw(Pose(round(w.looks()["pan"]), round(w.looks()["tilt"]), 0, "auto"), {"pan": Range(-80, 80, "", to="right"),
+                       "tilt": Range(-60, 60, "", to="bottom")}, 180, 320, ["1 hopper", "2"]).pam()
+    check("the picture shows them as well", wait_for(lambda: [f.read_bytes() for f in w.folder.glob("tmp*/angles.pam")] == [now()], 20))
+    for typed, wanted in (("s3hopper\r", "WARNING: save: hopper is the label of preset 1: nothing was saved"),
+                          ("s3desk\r", "WARNING: save: desk is a camera"), ("s312\r", "WARNING: save: 12: a preset is a number"),
+                          ("5", "there is no preset 5: s and 5 save the view as that")):
+        t.type(typed)
+        check(f"typed {typed!r}: {wanted}", t.shows(wanted) and w.presets() == ["1 hopper", "2"], t.seen())
+    t.type("s1\r")
+    check("a save over one says so before and after", t.shows("its label, in place of 1 hopper: letters") and t.shows(
+        "desk: preset 1 = pan ") and t.shows("(was: hopper: pan 0 tilt -93 zoom 0 focus auto)"), t.seen())
+    t.type("q")
+    check("q closes the window, and the terminal is as it was", (end := t.ended()) == "ended [0] as it was", end)
+    check("nothing else of it stays", w.films() == [] and not list(w.folder.glob("tmp*")), w.films())
+
+
+def t_live_terminal(w: World, check: Checks) -> None:
+    ways = (("a Ctrl-C", "", "\x03", "ended [130]"), ("...at a question", "", "s1hop\x03", "ended [130]"),
+            ("its window closed", "", "", "ended [0]"), ("...at a question", "", "s1hop", "ended [0]"),
+            ("a window that no TERM closes", "stuck=1", "q", "ended [0]"), ("a camera that is gone", "dies=30", "", "ended [1]"))
+    for what, how, typed, wanted in ways:
+        w.how(how)
+        t = Terminal(w, "-V", "live")
+        came = t.shows("presets: none")
+        t.type(typed)
+        if typed in ("", "s1hop") and not how:
+            came = came and (not typed or t.shows("hop"))
+            (w.folder / "close").touch()
+        end = t.ended(40)
+        check(f"{what} leaves the terminal as it was", came and end == f"{wanted} as it was", (came, end, t.seen()))
+        check("...and saves nothing", w.presets() == [], w.presets())
+        (w.folder / "close").unlink(missing_ok=True)
+    w.how("")
+    t = Terminal(w, "-V", "live", shell='set -m; "$@" & wait $!')
+    came = t.shows("live, until")
+    (w.folder / "close").touch()
+    end = t.ended(20)
+    check("behind a & it takes no keys, and is not stopped for asking", came and end.startswith("ended [0]") and "in this terminal:" not in t.seen(),
+          (end, t.seen()))
+
+
+def t_live_real_ffmpeg(w: World, check: Checks) -> None:
+    found = real_ffmpeg(w)
+    if found is None:
+        return check("skipped: there is no ffmpeg", True)
+    # in ffplay's place an ffmpeg that takes 10 pictures out of the pipe, and ends as a closed window does
+    w.program("ffplay", f'for a; do :; done\nexec {found}/ffmpeg -nostdin -v error -f mpegts -i "$a" -frames:v 10 "$S/%d.png"\n')
+    r = w.run("live")
+    check("what the real ffmpeg sends can be shown", r.rc == 0 and (w.folder / "10.png").is_file(), r.all())
+    png = (w.folder / "10.png").read_bytes() if r.rc == 0 else b""
+    check("...turned", struct.unpack(">II", png[16:24] or bytes(8)) == (48, 64), png[:24])
+    w.conf.write_text("[camera x]\npicture = test\nrotate = 90\ncontrol = uvc\nusb = 3564:ff02\ntilt = -60 to 60, bottom\n")
+    w.usb_is(usb_state(-1, -93))
+    # ...and lays the angles over a picture whose size only it knows: a pixel of its top edge, one of its bottom edge
+    picture = w.folder / "tool" / "picture_test.py"
+    picture.write_text(picture.read_text().replace("64x48", "640x480"))
+    w.program("ffplay", f'for a; do [ "$prev" = -vf ] && f=$a; prev=$a; done\nexec {found}/ffmpeg -nostdin -v error -f mpegts '
+              '-i "$a" -vf "${f%?out]},format=rgb24[out]" -frames:v 1 -f rawvideo "$S/over.rgb"\n')
+    r = w.run("-V", "live")
+    raw = (w.folder / "over.rgb").read_bytes() if (w.folder / "over.rgb").is_file() else b""
+    top, bottom = raw[240 * 3:241 * 3], raw[(639 * 480 + 240) * 3:(639 * 480 + 241) * 3]
+    check("...with the angles over it, at the picture's own edges", r.rc == 0 and len(raw) == 480 * 640 * 3 and top[0] > 200 > 90 > top[1]
+          and bottom[1] > 180 > 90 > bottom[0], (r.all(), len(raw), top.hex(), bottom.hex()))
+
+
+# ---- Ctrl-C and worse ----------------------------------------------------------------------------
+
+def ctrl_c(p: subprocess.Popen[str]) -> None:
+    """A Ctrl-C as a terminal sends it: to the whole foreground group."""
+    os.killpg(p.pid, signal.SIGINT)
+
+
+def wait_for(what: Callable[[], object], limit: float = 60) -> bool:
+    """Waits until WHAT holds: a loaded machine gets its time."""
+    end = time.monotonic() + limit
+    while not what():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def t_ctrl_c_waiting(w: World, check: Checks) -> None:
+    w.how("mute=1")
+    p = w.start("still", "nimbie")
+    check("it films", wait_for(lambda: "frame=" in w.film("log")), w.films())
+    ctrl_c(p)
+    out, err = p.communicate(timeout=60)
+    check("a Ctrl-C while the picture is awaited: 130 and one line", p.returncode == 130 and flat(err) == (
+        "my-camera: interrupted (Ctrl-C) while waiting for nimbie's first picture: none was taken"), (p.returncode, out, err))
+    check("...ffmpeg was told to end, and has", (w.folder / "told").exists())
+    check("...nothing is left", w.films() == [], w.films())
+
+
+def t_ctrl_c_filming(w: World, check: Checks) -> None:
+    p = w.start("film", "nimbie", "--seconds", "50")
+    began = wait_for(lambda: re.search(r"frame=\s+[1-9]\d", w.film("log")))
+    ctrl_c(p)
+    _, err = p.communicate(timeout=60)
+    check("a Ctrl-C ends a film of N seconds: 130", began and p.returncode == 130, (p.returncode, err))
+    found = re.fullmatch(r"my-camera: interrupted \(Ctrl-C\) while nimbie was filming: the film so far is kept, "
+                         r"(\S+\.mp4)", flat(err))
+    check("...what there is of it is kept, and named", found and Path(found.group(1)).is_file(), err)
+
+
+def t_ctrl_c_live(w: World, check: Checks) -> None:
+    log = w.folder / "log"
+    p = w.start("-D", os.fspath(log), "live", "nimbie")
+    began = wait_for(lambda: log.exists() and "live, until" in log.read_text())
+    ctrl_c(p)
+    _, err = p.communicate(timeout=60)
+    check("a Ctrl-C closes the live window: 130 and one line", began and p.returncode == 130 and flat(err).endswith(
+        "my-camera: interrupted (Ctrl-C) while nimbie was shown live: nothing is kept"), (p.returncode, err))
+    check("...ffmpeg has ended, and nothing is left", w.films() == [], w.films())
+
+
+def t_ctrl_c_turning(w: World, check: Checks) -> None:
+    p = w.start("aim", "tilt=-90")
+    began = wait_for(lambda: json.loads(w.usb.read_text()).get("tilt_by"))
+    ctrl_c(p)
+    _, err = p.communicate(timeout=60)
+    check("a Ctrl-C while it turns by speed", began and p.returncode == 130 and "while desk was turning" in flat(err),
+          (p.returncode, err))
+    check("...stops the camera, which would turn on to its end", json.loads(w.usb.read_text())["tilt_by"] == 0,
+          w.usb.read_text())
+
+
+def t_ctrl_c_command(w: World, check: Checks) -> None:
+    p = w.start("film", "nimbie", "--", "sh", "-c", "trap 'echo it ends; exit 7' INT; touch started; while :; do sleep 0.1; done")
+    began = wait_for((w.folder / "started").exists)
+    ctrl_c(p)
+    out, err = p.communicate(timeout=60)
+    check("a Ctrl-C is the filmed command's", began and "it ends" in out and p.returncode == 7, (p.returncode, out, err))
+    check.has("...the film goes on until it ends", "nimbie: Ctrl-C went to the command; it is filmed until it ends", err)
+    check.has("...and is kept", "nimbie.mp4 (0 KB, 1600x1200, ffmpeg [255])", out)
+    r = w.run("film", "nimbie", "--", "sh", "-c", "kill -TERM $$")
+    check("a command ended by a signal: 128 and its number", r.rc == 143, r.all())
+
+
+def t_killed(w: World, check: Checks) -> None:
+    p = w.start("film", "nimbie", "--seconds", "50")
+    began = wait_for(lambda: re.search(r"frame=\s+[1-9]", w.film("log")))
+    p.kill()
+    p.communicate(timeout=60)
+    films = w.state / "films"
+    ended = wait_for(lambda: list(films.rglob("*.ended")), 30)
+    check("my-camera killed: ffmpeg ends by itself, its file finished", began and ended
+          and w.film("ended") == "255\n", w.films())
+    check("...under a name that is no result", [n for n in w.films() if n.endswith(".mp4")]
+          == [n for n in w.films() if n.endswith(".part.mp4")] != [], w.films())
+    r = w.run("still", "nimbie")
+    check("...and the next run films", r.rc == 0, r.all())
+
+
+# ---- the commands, as the README shows them ------------------------------------------------------
+
+def unplug_nimbie(w: World) -> None:
+    (w.folder / "devices").write_text("\n".join(
+        line for line in DEVICES.splitlines() if "USB Camera" not in line and "Capture" not in line) + "\n")
+
+
+def t_list(w: World, check: Checks) -> None:
+    unplug_nimbie(w)
+    r = w.run("list")
+    check("list, as the README has it", [flat(line) for line in r.out.splitlines()] == [
+        "CAMERA THERE PICTURE CAN LOOKS AT",
+        "desk * yes 1080x1920 30 fps pan tilt zoom focus pan 30 tilt 0 zoom 0 focus auto",
+        "nimbie no 1600x1200 5 fps - -"] and r.rc == 0 and r.err == "", r.all())
+    starts = {tuple(m.start() for m in re.finditer(r"(?<=  )\S", line)) for line in r.out.splitlines()[:2]}
+    check("...its columns stand below each other", len(starts) == 1, r.out)
+    check("...it made nothing", not w.state.exists())
+    w.preset("hopper", HOPPER)
+    w.preset("", Pose(pan=5.5), 2)
+    r = w.run("list", "DESK")
+    check("list <camera>, as the README has it", r.out.splitlines() == [
+        "desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps",
+        "  looks at  pan 30 tilt 0 zoom 0 focus auto",
+        "  can       pan -130 to 130, tilt -90 to 90, zoom 0 to 100, focus 0 to 100 or auto",
+        "  presets   1 hopper: pan 30 tilt -10 zoom 0 focus auto",
+        "            2: pan 5.5"], r.all())
+    r = w.run("list", "nimbie")
+    check("one that is not there: why; nothing turns it, so `save` is not advised, which refuses it", flat(r.out) == "nimbie: "
+          'not there, USB Camera VID, 1600x1200, 5 fps why no camera whose name starts with "USB Camera VID" macOS lists: '
+          "FaceTime HD Camera, OBSBOT Tiny 3 StreamCamera plugged in? -- else name it in [camera nimbie] device", r.out)
+    w.conf.write_text(DEFAULT_CONFIG.replace("desk", "bare"))
+    check.has("one without presets: how to make one", "or auto presets none: my-camera save bare <preset> keeps where it looks",
+              w.run("list", "bare").out)
+    w.usb_is(usb_state(no_controls=1))
+    r = w.run("list", "bare")
+    check("one that lets nothing be set, and is not told to save that", r.out.endswith("  can       not turn, zoom or focus\n"), r.out)
+    check.has("an unknown camera", "ERROR 049 [2]: list: x: no camera - cameras: bare", w.run("list", "x").all())
+
+
+def t_list_together(w: World, check: Checks) -> None:
+    w.conf.write_text("".join(f"[camera c{n}]\npicture = macos\ndevice = FaceTime\ncontrol = uvc\nusb = 3564:ff02\n"
+                              for n in range(4)))
+    late = "import threading, my_camera\n_all = threading.Barrier(4)\n"
+    backend = next((w.home / ".python.venv").rglob("libusb1.py"))
+    backend.write_text(late + "from pathlib import Path\n\nclass Late(my_camera.StandInUsb):\n    asked = False\n"
+                       "    def enumerate_devices(self):\n        if not hasattr(threading.current_thread(), 'met'):\n"
+                       "            threading.current_thread().met = _all.wait(30)\n"
+                       "        return super().enumerate_devices()\n\ndef get_backend():\n"
+                       '    return Late(Path.home() / "usb.json")\n')
+    r = w.run("list")
+    check("all cameras are asked at once: each waits here for the others", r.rc == 0 and r.out.count(" yes ") == 4, r.all())
+    check("...macOS is asked for its cameras once", w.calls().count("-list_devices") == 1, w.calls())
+
+
+def t_aim(w: World, check: Checks) -> None:
+    w.usb_is(usb_state(-10, -10, speed=20))
+    r = w.run("aim", "pan=30", "tilt=-10")
+    check("aim, as the README has it", re.search(r"^  desk: pan 30 tilt -10 \[read back: 30, -10; 2\.\d s\]\n\Z", r.out,
+                                                  re.MULTILINE) and r.rc == 0, r.all())
+    check("...and nothing is left of the picture it opened", w.films() == [], w.films())
+    w.preset("wall", Pose(28, focus=50))
+    for name in ("wall", "WALL", "1"):
+        check.has(f"aim at a preset, called {name}", "desk: pan 28 focus 50 (preset 1 wall) [read back: 28, 50;",
+                  w.run("aim", "desk", name).all())
+    check.has("outside what it reports", "[2] ERROR 022 [2]: desk: pan 200 is outside -130 to 130 [as it reports]",
+              w.run("aim", "pan=200").all())
+    r = w.run("aim", "nimbie", "pan=10")
+    check.has("a camera with no control", "[2] ERROR 037 [2]: nimbie cannot turn - [camera nimbie] control names nothing",
+              r.all())
+    w.usb_is(usb_state(no_controls=1))
+    check.has("an axis it does not report", "[2] ERROR 021 [2]: desk cannot pan [it reports: nothing to set]",
+              w.run("aim", "pan=10").all())
+
+
+def t_asleep(w: World, check: Checks) -> None:
+    """2026-12-22, a Tiny 3 nobody had filmed with for a while: `aim pan=20 tilt=0` ended in "did not
+    arrive: wanted pan 20, it stands at pan -81", three times, and `save there` kept that pan -81."""
+    w.usb_is(usb_state(30, 0, sleeps=1))
+    check.has("asleep, it says it looks elsewhere", "looks at pan -81 tilt 0", w.run("list", "desk").all())
+    r = w.run("save", "there")
+    check.has("save keeps where it looks once awake", "desk: preset 1 there = pan 30 tilt 0 zoom 0 focus auto", r.all())
+    r = w.run("aim", "pan=20", "tilt=0")
+    check.has("aim wakes it first", "[0] desk: pan 20 tilt 0 [read back: 20, 0;", r.all())
+    w.usb_is(usb_state(0, 0, sleeps=1, pan_sent=30))
+    r = w.run("aim", "pan=30", "tilt=0")        # 15:35 that day: "wanted pan 30, it stands at pan 0"
+    check.has("what it was last sent it follows again", "[0] desk: pan 30 tilt 0 [read back: 30, 0;", r.all())
+    check("nothing is left of the pictures", w.films() == [], w.films())
+    w.usb_is(usb_state(-90, 0, sleeps=1, speed=2) .replace('"pan_to": -90', '"pan_to": 100'))
+    check.has("one that does not come to rest is not saved", "[1] ERROR 074 [1]: desk still turns after 10 s: nothing "
+              "was saved", w.run("save", "there").all())
+
+
+def t_aim_words(w: World, check: Checks) -> None:
+    before = w.usb.read_text()
+    for args, wanted in (
+            (("aim",), "051 [2]: aim: where to?"), (("aim", "pan=1", "pan=2"), "052 [2]: aim: pan=1 pan=2: a preset, or"),
+            (("aim", "wall", "pan=2"), "052 [2]"), (("aim", "roll=2"), "053 [2]: aim: there is no roll, there is pan, tilt, zoom, focus"),
+            (("aim", "pan=+5"), "053 [2]: aim: pan=+5: pan takes a number"), (("aim", "pan=auto"), "053 [2]: aim: pan=auto: pan takes a number"),
+            (("aim", "focus=x"), "053 [2]: aim: focus=x: focus takes a number or auto"),
+            (("aim", "desk", "pan", "20"), "054 [2]: aim: 20: one camera and one preset at most - cameras: desk, nimbie - an angle "
+             "is one word: pan=20"),
+            (("aim", "pan=nan"), "053 [2]"), (("aim", "a", "b"), "054 [2]: aim: b: one camera"),
+            (("aim", "hoper"), "048 [2]: hoper: no camera, and no preset of desk - cameras: desk, nimbie - presets of desk: none")):
+        r = w.run(*args)
+        check.has(f"{' '.join(args)} is refused", f"[2] ERROR {wanted}", r.all())
+    check("...and nothing was turned", w.usb.read_text() == before)
+    pose = pose_from({"pan": "-7.5", "focus": "auto"})
+    check("a pose from words", pose == Pose(pan=-7.5, focus="auto") and pose_from({"focus": 3}) == Pose(focus=3), pose)
+
+
+def t_save(w: World, check: Checks) -> None:
+    r = w.run("save", "hopper")
+    check("save", r.out.endswith("\n  desk: preset 1 hopper = pan 30 tilt 0 zoom 0 focus auto\n") and r.rc == 0, r.all())
+    check("the state directory it made is this user's alone", w.state.stat().st_mode & 0o777 == 0o700,
+          oct(w.state.stat().st_mode))
+    w.usb_is(usb_state(28, -10))
+    r = w.run("save", "desk", "Hopper")
+    check.has("saving over one says what it was, as the README has it", "desk: preset 1 hopper = pan 28 tilt -10 zoom 0 "
+              "focus auto (was: hopper: pan 30 tilt 0 zoom 0 focus auto)", r.all())
+    check.has("what was saved is where aim turns", "(preset 1 hopper) [read back: 28, -10, 0, auto;", w.run("aim", "hopper").out)
+    check.has("a number alone needs no label", "desk: preset 3 = pan 28", w.run("save", "3").all())
+    check.has("a new label gets the lowest free number", "desk: preset 2 wall = pan 28", w.run("save", "wall").all())
+    check.has("saving over a number keeps its label", "desk: preset 1 hopper = pan 28", w.run("save", "1").all())
+    check("...each is one preset", w.presets() == ["1 hopper", "2 wall", "3"], w.presets())
+    check.has("a camera's name is no preset's", "[2] ERROR 059 [2]: save: NIMBIE is a camera", w.run("save", "desk", "NIMBIE").all())
+    for name in ("../x", "0", "01", "a b"):
+        check.has(f"nor is {name}", f"[2] ERROR 056 [2]: save: {name}: a preset is a number from 1 on, or a label",
+                  w.run("save", name).all())
+    check.has("a name is needed", "[2] ERROR 055 [2]: save: one number or label", w.run("save").all())
+    check.has("no empty word names one without a label", "[2] ERROR 048 [2]: : no camera, and no preset", w.run("aim", "").all())
+    check.has("a camera that cannot turn has none", "[2] ERROR 057 [2]: nimbie cannot turn", w.run("save", "nimbie", "x").all())
+    (w.state / "presets" / "desk" / "1.json").write_text('{"label": "", "pan": "left"}')
+    check.has("a preset file that is none is named", "[1] ERROR 036 [1]: ", w.run("aim", "hopper").all())
+
+
+def t_save_past_its_range(w: World, check: Checks) -> None:
+    """2026-12-23, a Tiny 3 above a DVD loader, its USB cable in the way of any other place: it looked at tilt
+    -93, past the -90 it reports, and v0.4 refused to save that."""
+    w.usb_is(usb_state(0, -93))
+    check.has("a view past what the camera reports is saved as it is", "desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto", w.run("save", "hopper").all())
+    w.usb_is(usb_state(20, 0, speed=60))
+    r = w.run("aim", "hopper")
+    check("turned away, it is found again", r.rc == 0 and re.search(
+        r"\(preset 1 hopper\) \[read back: -?[01], -9[234], 0, auto;", flat(r.out)), r.all())
+    r = w.run("still", "1")
+    check("...by a still too, which leaves the camera where it is", r.rc == 0 and "0.0 s]" in r.out, r.all())
+
+
+def t_wrong_use(w: World, check: Checks) -> None:
+    for args, wanted in (
+            (("film",), "009 [2]: film: how long? --seconds N, or -- <command>\n"), ((), "065 [2]: which command?"),
+            (("film", "--seconds", "2", "--", "true"), "009 [2]: film: how long? --seconds N, or -- <command>, not both"),
+            (("film", "--"), "009 [2]"), (("film", "--seconds", "0"), "067 [2]: film: --seconds 0: whole seconds"),
+            (("film", "--seconds"), "067 [2]"), (("still", "--seconds", "2"), "066 [2]: still takes no --seconds"),
+            (("aim", "x", "--", "true"), "066 [2]: aim takes no --"), (("turn",), "065 [2]: turn: no such command"),
+            (("--still",), "063 [2]: --still: no such option; you mean: my-camera still"),
+            (("still", "--fast"), "064 [2]: --fast: no such option"), (("list", "--config"), "062 [2]"),
+            (("-D", "/none/log", "list"), "073 [2]: -D: cannot write /none/log"),
+            (("still", "a", "b"), "050 [2]: still: b: one camera and one preset"),
+            (("live", "a", "b"), "050 [2]: live: b: one camera and one preset"), (("diag", "x"), "068 [2]")):
+        check.has(f"{' '.join(args) or 'no command'} is refused", f"[2] ERROR {wanted}", w.run(*args).all())
+    unplug_nimbie(w)
+    r = w.run("still", "nimbie")
+    check.has("a camera that is not there, as the README has it", 'ERROR 012 [1]: nimbie: no camera whose name starts with '
+              '"USB Camera VID" - macOS lists: FaceTime HD Camera, OBSBOT Tiny 3 StreamCamera - plugged in? -- else name it '
+              "in [camera nimbie] device", r.all())
+    check.has("a command that is not there is not filmed", "[127] ERROR 043 [127]: film: there is no command no-such",
+              w.run("film", "desk", "--", "no-such").all())
+    check("...and no camera was opened for any of this", " -i USB" not in w.calls() and "open" not in w.calls(), w.calls())
+    w.conf.write_text(DEFAULT_CONFIG.replace("default = desk", "") + NIMBIE)
+    check.has("two cameras and no default", "[2] ERROR 047 [2]: which camera? - cameras: desk, nimbie", w.run("still").all())
+    check.has("...a word that is none of them is named", "ERROR 047 [2]: dsk: no camera, and there is no default one whose preset "
+              "it could be - cameras: desk, nimbie", w.run("still", "dsk").all())
+
+
+def t_command_does_not_start(w: World, check: Checks) -> None:
+    w.program("no-shebang", "")
+    (w.bin / "no-shebang").write_bytes(b"\0")
+    r = w.run("film", "nimbie", "--", "no-shebang")
+    check.has("a command the system cannot start", "[127]", r.all())
+    check.has("...is an error", "ERROR 046 [127]: film: cannot start no-shebang: Exec format error", r.err)
+    check("...and its film goes", w.films() == [], w.films())
+
+
+# ---- the tool itself -----------------------------------------------------------------------------
+
+def t_verbosity(w: World, check: Checks) -> None:
+    plain, more = w.run("list"), w.run("-V", "list")
+    check("-V shows all the plain run does, and more", set(plain.out.splitlines()) < set(more.out.splitlines()), more.out)
+    for args in (("list", "-Q"), ("-Q", "still", "nimbie")):
+        check(f"{' '.join(args)} shows nothing but errors", w.run(*args).all() == "[0] ")
+    check.has("...errors it shows", "ERROR 037", w.run("-Q", "aim", "nimbie", "pan=1").err)
+    log = w.folder / "log.txt"
+    r = w.run("-D", os.fspath(log), "still", "nimbie")
+    check.has("-D shows each command run, and why", ">>> " + os.fspath(w.bin / "open") + " -n -W ", r.err)
+    check.has("...and why", "> macOS gives the camera to an app that `open` started, never to a shell", r.err)
+    text = log.read_text()
+    check("...its log has it all, with the time", re.search(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}  >>> ", text)
+          and "nimbie.jpg" in text, text)
+    long = [line for line in (more.out + r.out + r.err).splitlines() if len(line) > WIDTH and " " in line.strip()[:WIDTH]]
+    check("wrapped() breaks at spaces", wrapped("  - " + "word " * 30).splitlines()[1].startswith("    word"), long)
+
+
+def t_help(w: World, check: Checks) -> None:
+    r = w.run("-h")
+    check("-h is the usage", r.out == USAGE and r.rc == 0, r.all())
+    w.conf.unlink()
+    check("...without a config too", w.run("list", "--help").out == USAGE)
+    r = w.run("--create-config")
+    check("--create-config prints the default config", r.out == DEFAULT_CONFIG and r.rc == 0, r.all())
+    file = w.folder / "new.conf"
+    check.has("...or writes it", f"wrote {file}", w.run("--create-config", os.fspath(file)).out)
+    check("...as printed", file.read_text() == DEFAULT_CONFIG)
+    check.has("...never over a file that is there", "[2] ERROR 060 [2]:", w.run(f"--create-config={file}").all())
+    r = w.run("--config", os.fspath(file), "list")
+    check.has("...and it works as it is", "desk * yes 1080x1920 30 fps", r.all())
+
+
+def t_version(w: World, check: Checks) -> None:
+    folder = w.folder / "tool"
+    folder.mkdir()
+    for file in (Path(_launcher), *modules()):
+        shutil.copy(file, folder)
+    def version(launcher: Path) -> str:
+        return subprocess.run([launcher, "--version"], env={**os.environ, "HOME": os.fspath(w.home)}, capture_output=True,
+                              text=True, check=False).stdout
+    copy = folder / SCRIPT_NAME
+    first = version(copy)
+    check("--version names version and build", re.fullmatch(
+        rf"my-camera {re.escape(SCRIPT_VERSION)} \((commit \w+, build [0-9a-f]{{12}}|build [0-9a-f]{{12}}, unstamped)\)\n",
+        first), first)
+    with (folder / "control_uvc.py").open("a") as f:
+        f.write("# changed\n")
+    check("a changed module is another build", version(copy) != first)
+    (w.folder / "bin2").mkdir()
+    (w.folder / "lib").mkdir()
+    copy.rename(w.folder / "bin2" / SCRIPT_NAME)
+    folder.rename(w.folder / "lib" / SCRIPT_NAME)
+    (w.folder / "link").symlink_to(w.folder / "bin2" / SCRIPT_NAME)
+    check("installed as bin/ and lib/, and through a link, it runs", version(w.folder / "link").startswith("my-camera "))
+
+
+def t_venv(w: World, check: Checks) -> None:
+    venv = w.home / ".python.venv" / SCRIPT_NAME
+    planted = w.folder / "planted"
+    venv.rename(planted)
+    # stands for python where it makes the environment, and for that one's pip
+    w.program("python", f'case " $* " in\n*" -m venv --clear "*) mkdir -p "$4" && cp -R {shlex.quote(os.fspath(planted))}/ "$4"\n'
+                        f'\trm "$4/installed" "$4/bin/python"\n\tln -s "$0" "$4/bin/python" ;;\n'
+                        '*" -m pip install "*) [ ! -e "$S/offline" ] || { echo "no route to pypi" >&2; exit 1; }\n'
+                        '\tln -sf "$PYTHON" "$0" ;;\n*) exit 9 ;;\nesac\n')
+    w.launcher.write_text(w.launcher.read_text().replace(
+        "my_camera.entry", f"\nif sys.prefix != {os.fspath(venv)!r}:\n"
+                           f"    sys.executable = {os.fspath(w.bin / 'python')!r}\nmy_camera.entry"))
+    check("what needs no camera makes no environment", w.run("--version").err == "" and not venv.exists())
+    (w.folder / "offline").touch()
+    r = w.run("list")
+    check.has("no way to the packages is an error, with pip's reason", "[1]", r.all())
+    check.has("...with pip's reason", "ERROR 035 [1]: cannot set up", r.err)
+    check.has("...from pip", "- no route to pypi", r.err)
+    (w.folder / "offline").unlink()
+    r = w.run("list")
+    check.has("the next run does it over, and says so once", f"setting up {venv}, once (pyusb: some camera of the config "
+              "needs it)", r.err)
+    check("...then does what it was called for", r.rc == 0 and "desk *" in r.out, r.all())
+    r = w.run("list")
+    check("the run after that says nothing of it", r.err == "" and "desk *" in r.out, r.all())
+    w.conf.write_text("[camera x]\npicture = macos\ndevice = FaceTime\n")
+    venv.rename(w.folder / "gone")
+    check("cameras that need no package need no environment", w.run("list").err == "" and not venv.exists())
+
+
+def t_completion(w: World, check: Checks) -> None:
+    file, zshrc = w.home / ".zsh" / "completions" / "_my-camera", w.home / ".zshrc"
+    zshrc.write_text("plugins=(git)\nsource $ZSH/oh-my-zsh.sh\n")
+    dump = w.home / ".zcompdump-x"
+    dump.touch()
+    w.run("--version")
+    check("a run installs the completion, for all to read", file.read_text() == ZSH_COMPLETION
+          and file.stat().st_mode & 0o777 == 0o644, oct(file.stat().st_mode))
+    check("...drops zsh's old list of them", not dump.exists())
+    text = zshrc.read_text()
+    check("...and names its directory before oh-my-zsh is read", text.index("fpath=(~/.zsh") < text.index("source $ZSH"), text)
+    dump.touch()
+    w.run("--version")
+    check("a second run changes nothing", zshrc.read_text() == text and dump.exists())
+    zshrc.write_text("export X=1\n")
+    w.run("--version")
+    check("the line is looked for on every run", "autoload -Uz compinit && compinit" in zshrc.read_text(), zshrc.read_text())
+    r = subprocess.run(["/bin/zsh", "-n", os.fspath(file)], capture_output=True, text=True, check=False)
+    check("zsh reads it", r.returncode == 0, r.stderr)
+
+
+def t_completion_words(w: World, check: Checks) -> None:
+    w.preset("hopper", HOPPER)
+    w.preset("", HOPPER, 2)
+    def offers(*words: str) -> list[str]:
+        return [line.partition(":")[0] for line in w.run("diag", "complete", *words).out.splitlines()]
+    check("the commands first", offers()[:len(VERBS)] == list(VERBS), offers())
+    for words, wanted in ((("still",), ["desk", "nimbie", "hopper", "2"]), (("still", "nimbie"), []),
+                          (("-V", "film", "desk"), ["hopper", "2", "--seconds", "--"]), (("list",), ["desk", "nimbie"]),
+                          (("aim", "desk"), ["hopper", "2", "pan=", "tilt=", "zoom=", "focus="]),
+                          (("aim", "pan=3"), ["tilt=", "zoom=", "focus="])):
+        check(f"after {' '.join(words)}", offers(*words) == wanted, offers(*words))
+    check("no camera is asked for it", w.calls() == "", w.calls())
+    w.conf.unlink()
+    r = w.run("diag", "complete")
+    check("without a config the commands alone, and no error", r.err == "" and offers()[:1] == ["list"], r.all())
+    listed = {line.partition(":")[0] for line in complete(None, ())}
+    check("every command and option of the usage is offered", all(
+        name in listed for name in re.findall(r"(?m)^  ([a-z]+) |(?<=[ \[])(--?[A-Za-z-]+)(?=[ \]\n])", USAGE)
+        for name in name if name and name != "--seconds" and name != "--"), listed)
+
+
+ON_TAB: Final = r"""
+zmodload zsh/zpty
+until_seen() {                          # reads what the shell shows until it holds $1, 20 s at most
+    local piece
+    for _ in {1..200}; do
+        while zpty -r -t z piece; do seen+=$piece; done
+        [[ $seen == *$1* ]] && return
+        sleep 0.1
+    done
+}
+zpty -b z 'zsh -f -i'
+zpty -w z "PATH=\$OWN_PATH; fpath=(~/.zsh/completions \$fpath); autoload -Uz compinit; compinit -u -d ~/dump"
+zpty -w z "line() { print -r -- \"<\$BUFFER>\" }; zle -N line; bindkey '^T' line; print READY\$((1 + 1))"
+until_seen READY2
+for typed wanted in 'my-camera ' 'one picture' 'my-camera still d' '<my-camera still desk >' \
+    'my-camera film desk --s' '<my-camera film desk --seconds >'; do
+    seen=
+    zpty -w -n z "$typed"$'\t'${${wanted:#<*}:+$'\t'}$'\x14'     # ^T: the line as it now is, which zsh redraws in bits
+    until_seen $wanted
+    print -r -- "[$typed] ${${(M)seen:#*$wanted*}:+offers $wanted}"
+    zpty -w -n z $'\x15'
+done
+zpty -d z
+"""
+
+
+def t_completion_on_tab(w: World, check: Checks) -> None:
+    w.program(SCRIPT_NAME, 'exec "$PYTHON" -I -S "$S/launcher" "$@"\n')
+    w.run("--version")
+    env = w.env()
+    env |= {"TERM": "dumb", "OWN_PATH": env["PATH"]}       # /etc/zshenv may put an installed my-camera in front
+    p = subprocess.run(["/bin/zsh", "-f", "-c", ON_TAB], env=env, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, check=False)
+    check("Tab in a real zsh offers commands, cameras and options", p.stdout.splitlines() == [
+        "[my-camera ] offers one picture", "[my-camera still d] offers <my-camera still desk >",
+        "[my-camera film desk --s] offers <my-camera film desk --seconds >"], p.stdout + p.stderr)
+
+
+def t_unexpected(w: World, check: Checks) -> None:
+    presets = w.state / "presets" / "desk"
+    presets.mkdir(parents=True)
+    presets.chmod(0)
+    logs = w.folder / "log" / user()
+    logs.mkdir(parents=True)
+    r = w.run("still", "hopper")
+    presets.chmod(0o700)
+    check("a failure nobody expected: 70, and one ERROR", r.rc == 70 and r.err.count("ERROR") == 1, r.all())
+    check.has("...what it was", "ERROR 069 [70]: unexpected, before anything was done: PermissionError:", r.err)
+    check.has("...where its trace is", f"- the trace: {logs}/my-camera.trace", r.err)
+    check("...which is not on the screen", "Traceback" not in r.all() and "Traceback" in (logs / "my-camera.trace").read_text())
+    reader, writer = os.pipe()
+    os.close(reader)
+    p = subprocess.run([sys.executable, "-I", "-S", w.launcher, "list"], env=w.env(), stdout=writer, stderr=subprocess.PIPE,
+                       text=True, check=False)
+    os.close(writer)
+    check("a reader that has enough (| head) is no failure to report", p.stderr == "" and p.returncode == 141,
+          (p.returncode, p.stderr))
+
+
+def t_run_tests_all_reported(w: World, check: Checks) -> None:
+    """2026-12-23 02:20, ada: "1 of 67 never reported": `live fails` ended while `keys` had put another stdout in place,
+    and its line went there."""
+    (w.folder / "two.py").write_text("""\
+import contextlib, io, sys, threading, time
+import my_camera
+hidden = threading.Event()
+def x_hides(w, check):
+    with contextlib.redirect_stdout(io.StringIO()):
+        hidden.set()
+        time.sleep(1)
+    check("", True)
+def x_ends(w, check):
+    check("", hidden.wait(30))
+my_camera.TESTS = x_hides, x_ends
+sys.exit(my_camera.run_selected(my_camera.TESTS))
+""")
+    r = subprocess.run([sys.executable, "-S", w.folder / "two.py"], env={**w.env(), "PYTHONPATH": os.fspath(HERE), "TESTS_JOBS": "2"},
+                       capture_output=True, text=True, timeout=120)
+    check("a test that ends while another has stdout redirected is reported", r.stdout.split("\n") == [
+        "1..2", "ok 2 - ends", "ok 1 - hides", "# 2 checks passed, 0 failed -- 2 test(s)", ""], (r.stdout, r.stderr))
+
+
+def t_run_tests(w: World, check: Checks) -> None:
+    r = w.run("--run-tests", "--list")
+    check("--run-tests --list: the run list, by title and function", r.out == "".join(
+        f"{title(t)}\tt_{t.__name__[2:]}\n" for t in TESTS) and r.rc == 0, r.all())
+    names = w.folder / "titles"
+    names.write_text("the suite: codes\npose text\n")
+    r = w.run("--run-tests", "--titles", os.fspath(names))
+    check("--titles runs what its file lists, in TAP", sorted(re.findall(r"(?m)^ok \d+ - (.*)$", r.out)) == [
+        "pose text", "the suite: codes"] and r.out.startswith("1..2\n") and r.rc == 0, r.all())
+    names.write_text("no such test\npose text\n")
+    r = w.run("--run-tests", "--titles", os.fspath(names))
+    check("a title no test has fails the run", r.rc == 1 and "no such test" in r.out, r.all())
+    r = w.run("--run-tests", "pose")
+    check("a filter picks by title", re.findall(r"(?m)^ok \d+ - (.*)$", r.out) == ["pose text"] and r.rc == 0, r.all())
+    check.has("a filter that finds nothing is no pass", "[1]", w.run("--run-tests", "nothing-like-it").all())
+    check.has("--titles needs its file", "[2] ERROR 070 [2]:", w.run("--run-tests", "--titles").all())
+
+
+def t_pose_text(w: World, check: Checks) -> None:
+    percent = {"pan": Range(0, 100, "%"), "tilt": Range(0, 100, "%")}
+    check("a pose in words", pose_text(Pose(29.98, -0.04, 7.25), {}) == "pan 30 tilt 0 zoom 7.2", pose_text(Pose(29.98, -0.04), {}))
+    check("...with the camera's unit", pose_text(Pose(20, 50), cast("Mapping[Axis, Range]", percent)) == "pan 20 % tilt 50 %")
+    check("...with nothing to say", pose_text(Pose(), {}) == "it does not say")
+
+
+# ---- the source ----------------------------------------------------------------------------------
+
+def t_suite_run_list(w: World, check: Checks) -> None:
+    defined = re.findall(r"(?m)^def (t_\w+)\(", Path(__file__).read_text())
+    check("every test is defined once and in the run list once", sorted(defined) == sorted(t.__name__ for t in TESTS),
+          set(defined) ^ {t.__name__ for t in TESTS})
+
+
+def t_suite_codes(w: World, check: Checks) -> None:
+    codes = [code for file in modules() for code in re.findall(r'(?:\bErr|\.bad)\("(\d+)"|trouble\(f"ERROR (\d+) ',
+                                                                             file.read_text())]
+    flat_codes = [a or b for a, b in codes]
+    check("every error has a code of its own, 3 digits", len(set(flat_codes)) == len(flat_codes)
+          and all(len(code) == 3 for code in flat_codes), sorted(c for c in flat_codes if flat_codes.count(c) > 1))
+
+
+def t_suite_nothing_private(w: World, check: Checks) -> None:
+    beside = [HERE / name for name in (SCRIPT_NAME, "README.md", f"{SCRIPT_NAME}.tests.links") if (HERE / name).is_file()]
+    for file in (*modules(), *beside):
+        found = re.findall(r"/Users/\w+|\b(?:10|192\.168|172\.(?:1[6-9]|2\d|3[01]))(?:\.\d{1,3}){2,3}\b", file.read_text())
+        check(f"{file.name} names no home and no private address", not found, found)
+
+
+def t_suite_readme(w: World, check: Checks) -> None:
+    readme = HERE / "README.md"
+    if not readme.is_file():
+        return check("skipped: an installed copy has no README", True)
+    text = readme.read_text()
+    check("the README has the usage as -h prints it", USAGE in text)
+    config = DEFAULT_CONFIG[DEFAULT_CONFIG.index("[my-camera]"):]
+    check("...and the config as --create-config prints it", config in text)
+
+
+Test = Callable[[World, Checks], None]
+TESTS: Final[tuple[Test, ...]] = (
+    t_suite_run_list, t_suite_codes, t_suite_nothing_private, t_suite_readme,
+    t_config_kinds, t_config_layers, t_config_search, t_config_errors, t_site_conf,
+    t_pose_text, t_arrive_slowly, t_arrive_late_start, t_arrive_already_there, t_arrive_dropped_tilt, t_arrive_never_still, t_arrive_blind,
+    t_usb_stand_in, t_uvc_reads, t_uvc_moves, t_uvc_by_speed, t_uvc_errors, t_mac_app, t_mac_devices, t_new_kind,
+    t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
+    t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
+    t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
+    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_terminal, t_live_real_ffmpeg,
+    t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_killed,
+    t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_past_its_range, t_bounds,
+    t_wrong_use, t_command_does_not_start,
+    t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
+
+
+def title(test: Test) -> str:
+    """What TAP, --list, a filter and --titles call TEST; one that reads the source only is `the suite:`'s,
+    which a commit gate runs every time."""
+    name = test.__name__[2:].replace("_", " ")
+    return f"the suite: {name[6:]}" if name.startswith("suite ") else name
+
+
+def run_tests(what: Sequence[str]) -> int:
+    """--run-tests [FILTER | --list | --titles FILE]."""
+    if what[:1] == ("--list",):
+        print("\n".join(f"{title(test)}\t{test.__name__}" for test in TESTS))
+        return 0
+    if what[:1] != ("--titles",):
+        return run_selected([test for test in TESTS if " ".join(what) in title(test)])
+    if len(what) != 2 or not Path(what[1]).is_file():
+        raise Err("070", "--run-tests --titles: a file of test titles, one per line", 2)
+    wanted = [line for line in Path(what[1]).read_text().splitlines() if line.strip()]
+    rc = run_selected([test for test in TESTS if title(test) in wanted])
+    if unknown := set(wanted) - set(map(title, TESTS)):
+        print(f"# --titles: no test is called {', '.join(sorted(unknown))}")
+        return 1
+    return rc
+
+
+def run_selected(tests: Sequence[Test]) -> int:
+    """TESTS side by side, each in a world of its own, as TAP: the plan, then a line per test as it
+    ends, its number the one in the run list. No test at all is no pass."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)    # a shell's `&` has it ignored, for a test's tool too
+    out = sys.stdout            # a test may put another in its place meanwhile, for all of them
+    print(f"1..{len(tests)}", flush=True)
+    root = Path(tempfile.mkdtemp(prefix=f"{SCRIPT_NAME}-tests."))
+
+    def one(test: Test) -> tuple[int, int]:
+        check = Checks()
+        try:
+            test(World(root / test.__name__), check)
+        except Exception:               # a test that dies did not pass; its trace is the finding
+            check(f"it died: {traceback.format_exc()}", False)
+        lines = [f"{'not ok' if check.failed else 'ok'} {TESTS.index(test) + 1} - {title(test)}",
+                 *(f"#   FAIL {line}".replace("\n", "\n#        ") for line in check.failed)]
+        print("\n".join(lines) + "\n", end="", flush=True, file=out)      # in one piece: others print beside it
+        return check.passed, len(check.failed)
+
+    try:
+        jobs = int(os.environ.get("TESTS_JOBS") or min(os.cpu_count() or 1, 8))
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            results = list(pool.map(one, tests))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    passed, failed = (sum(column) for column in zip(*results)) if results else (0, 1)
+    print(f"# {passed} checks passed, {failed} failed -- {len(tests)} test(s)", file=out)
+    return 1 if failed else 0

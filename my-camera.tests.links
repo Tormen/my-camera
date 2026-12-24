@@ -1,0 +1,90 @@
+# my-camera.tests.links -- a test tied to a definition it reaches only by running the tool,
+# which a commit gate cannot see in the test's text.
+# <definition> TAB <test title> TAB <the case>
+launcher	version	the launcher's own lines: beside its modules, installed as bin/ and lib/, through a link
+entry	unexpected	every failure becomes one ERROR line; a trace goes into a file
+entry	wrong use	a wrong command line ends with its error and exit status
+entry	ctrl c waiting	a Ctrl-C: one line, 130
+main	list	the dispatch, from the command line to its output
+parse	wrong use	every way a command line is wrong
+parse	verbosity	-Q, -V and -D with its log
+read_config	config layers	the files read in order, key by key
+make_camera	config errors	every value a camera's section refuses
+make_camera	new kind	a module beside the others is found by its name
+module_of	config kinds	an unknown kind names the ones there are
+enter_venv	venv	the environment made on first use, over after a failure, silent after
+record	film command	the order: picture, turn, command, tail
+record	still	the picture is the one after arrival
+record	film not arrived	nothing is taken, the command not started
+Recording	film real ffmpeg	ffmpeg itself takes the arguments and finishes the files
+Recording	no first picture	why ffmpeg ended is said
+Recording	no picture in time	a camera that never sends a picture is given up
+Recording	killed	ffmpeg ends when this process is gone
+Recording	ctrl c filming	the film so far is kept
+job_script	killed	ffmpeg ends when this process is gone
+job_script	film real ffmpeg	a TERM finishes the file
+film_command	film ends early	the film ended before its command
+film_seconds	film seconds	the film ended before its seconds
+run_command	ctrl c command	a Ctrl-C is the command's
+run_command	command does not start	a command the system cannot start
+steady	film unsettled	a camera that does not rest is filmed, with a WARNING
+say_turned	film turned	a camera that turned is a WARNING
+opening	asleep	aim and save wake the camera first
+opening	no first picture	a camera that is not there, or gives no picture
+turn	aim	the line that says it is there
+report	list together	all cameras are asked at once
+bounds_of	bounds	the config's bounds hold nothing: aim goes past them
+ranges	bounds	list and aim go by what the camera reports
+live	live angles	the drawing, and the filter that lays it over
+live	live real ffmpeg	ffmpeg itself takes the filter
+filter	live real ffmpeg	ffmpeg itself takes the filter
+camera_app	mac app	built, signed, left alone, built again
+Presets	save	kept, said, turned to
+complete	completion words	what is offered after which words
+run_tests	run tests	--list, --titles and a filter
+run_selected	run tests	the TAP lines and the exit status
+record	ends before	ffmpeg ended before the still, or before the command could start
+job_script	deaf ffmpeg	an ffmpeg that ignores its TERM is killed
+ZSH_COMPLETION	completion on tab	what a real zsh shows on Tab
+install_completion	completion	installed once, left alone after
+diag	completion words	without a config, the commands alone
+version_line	version	a changed module is another build
+create_config	help	printed, written, never over a file
+write_trace	unexpected	the trace is in a file
+cmd_take	wrong use	how long, and which camera
+cmd_aim	aim words	every way its words are wrong
+cmd_save	save	kept, said, refused
+check_aim	aim	an axis or a number the camera does not report
+correct	uvc by speed	an angle stops at tilt -59, pushes by speed go on
+_push	ctrl c turning	a Ctrl-C during a push stops the camera
+check_aim	save past its range	a preset past the reported end is turned to
+live	live	the picture reaches the window, nothing is kept
+live	live fails	no window, or a picture that ends: an error each
+live	ctrl c live	the window closes, nothing is left
+Recording	live real ffmpeg	ffmpeg itself writes a picture into the pipe
+live	live terminal	a Ctrl-C, a closed window, one that no TERM closes, a camera that is gone: the terminal as it was
+terminal	live terminal	behind a & no keys are taken
+Steering	live keys	cursor keys, 1 to 9, s and a number, a label, q
+Keys	keys	a held key, letters, a question's answer
+draw	live keys	the presets in the picture
+check_label	live keys	a label that is taken, a camera, digits alone
+check_label	save	every way a label is wrong
+save_view	save past its range	a view past what the camera reports
+cmd_save	save	a number, a label, one that is there
+part	live keys	a question and its answer
+Login	instar is not there	a login file missing, readable by others, malformed
+bad	config errors	a login typed into an address is not shown
+ask	instar	the login in a header, in no address and no output
+ask	instar is not there	refused, another machine, one that never answers
+save	instar is not there	a preset kept under another number than told
+get	instar	a number is a number before it is a label
+view_text	instar	a preset without angles
+look_text	instar	the preset it stands at, none when at none
+presets_in	instar is not there	a camera that does not say its presets
+save_view	instar live keys	a number the camera has not
+save_view	instar is not there	a ninth preset
+soon	instar is not there	a Tab waits a second at most
+shown_ranges	instar live keys	the config's range in the camera's unit
+make_camera	instar	who keeps the presets
+Rtsp	rtsp real ffmpeg	ffmpeg takes the address on its standard input, the login is right, percent-encoded
+heard	instar	-D: what was asked and what was said

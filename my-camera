@@ -1,0 +1,17 @@
+#!/usr/bin/env -S python3 -I -S
+# my-camera -- the LAUNCHER. Every line of the tool is in the module my_camera.py and the
+# picture_<kind>.py and control_<kind>.py beside it: CPython caches bytecode for IMPORTED modules
+# only, so the file that is started is kept to these few lines.
+#
+# The modules are found beside this file (a checkout) or in ../lib/my-camera (installed as
+# bin/my-camera + lib/my-camera/*.py), after every symlink is followed. -I keeps PYTHONPATH and the
+# user's site out, -S skips site: what a module needs beyond that comes from the tool's own venv.
+import os
+import sys
+
+_self = os.path.realpath(__file__)
+_dir = os.path.dirname(_self)
+sys.path[:0] = [_dir, os.path.join(os.path.dirname(_dir), "lib", "my-camera")]
+import my_camera  # noqa: E402
+
+my_camera.entry(_self)

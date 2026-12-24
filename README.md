@@ -1,0 +1,364 @@
+# my-camera
+
+**my-camera** takes stills, films, and turns, zooms and focuses a camera that can.
+
+    my-camera still                      a picture from the default camera
+    my-camera film -- my-nimbie load     a film of the command, ended 2 s after it
+    my-camera live                       its picture in a window, as it happens
+    my-camera aim hopper                 turn to the preset "hopper"
+
+It runs on macOS and films the cameras macOS lists: USB cameras and the built-in one. It turns those
+that take the standard requests of the USB video class (UVC).
+
+It takes the stream of a network camera (RTSP), too, and turns INSTAR's 2K+ series (IN-8415). That part is
+built from INSTAR's documentation and tested against stand-ins only: **not tried on a real one yet**.
+
+It needs `ffmpeg` (`ffplay`, which shows the live picture, comes with it), and `libusb` to turn a camera:
+`brew install ffmpeg libusb`. The one Python package it uses, pyusb, it installs into an environment of
+its own (`~/.python.venv/my-camera`) on first use.
+It installs its own zsh completion, too: camera and preset names on Tab.
+
+`-h` prints:
+
+```
+usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
+
+  list [<camera>]           each camera: there or not, what it can do, where it looks;
+                            one camera: its ranges and presets too
+  still [<camera>] [<preset>]
+                            one picture: <base>.jpg
+  film [<camera>] [<preset>] [--seconds N] [-- <command> [<arg>...]]
+                            a film with sound: <base>.mp4 -- N seconds, or as long as
+                            <command> runs on this terminal; one of the two is needed
+  live [<camera>] [<preset>]
+                            its picture in a window, until that is closed (q); nothing is kept
+                            -V: with its angles, and at each edge how far that is from its range;
+                            on this terminal the cursor keys turn it, 1 to 9 recall a preset,
+                            s and 1 to 9 save the view as one, asking for a label, q closes it
+  aim [<camera>] <preset>   turn to a preset
+  aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
+                            turn, zoom or focus; what is not named stays
+  save [<camera>] <preset>  keep where the camera looks now as <preset>; a new label gets
+                            the lowest free number
+
+  -Q  errors only   -V  more detail   -D  each command run, and FILE as its log
+  --create-config [FILE]    the default config, on stdout or into a new FILE
+  --run-tests [FILTER]      the tests
+  --version  -h
+
+<camera>: a [camera <name>] section of the config; none: [my-camera] default,
+or the only camera there is. <preset>: its number, or its label.
+<base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
+Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
+not tried on a real one yet.
+
+exit: 0 done, 1 failed, 2 wrong use, 130 Ctrl-C; film -- <command>: the command's,
+1 when the camera did not arrive and <command> was never started
+```
+
+## The config
+
+`my-camera --create-config` prints one to start from. A section per camera:
+
+```ini
+[my-camera]
+default = desk
+# films =                                 # empty: films/ in my-camera's state directory
+
+[camera desk]
+picture   = macos                         # a camera macOS lists (USB, built-in)
+device    = OBSBOT Tiny 3 StreamCamera    # the first whose name starts so, up to a ':'
+sound     = OBSBOT Tiny 3 Microphone      # empty: no sound
+size      = 1920x1080                     # empty: macOS picks
+framerate = 30
+rotate    = 90                            # clockwise: 90, 180, 270; empty: as it comes
+control   = uvc                           # turns it over USB; empty: it cannot turn
+usb       = 3564:ff02
+pan       =                               # for live -V, no limit: a range, and the edge of the picture a
+tilt      =                               # larger angle looks to: -80 to 80, right; empty: as it reports
+
+# A network camera; not tried on a real one yet.
+# [camera entrance]
+# picture    = rtsp                       # the stream of a network camera
+# url        = rtsp://192.0.2.20:554/livestream/11
+# login_file =                            # one line, user:password, chmod 600; empty: logins/entrance
+#                                         # in my-camera's state directory
+# control    = instar                     # turns INSTAR's 2K+ series (IN-8415); it keeps its own presets
+# web        = http://192.0.2.20
+```
+
+`picture` and `control` name a kind each: where the picture comes from (`macos`, `rtsp`), what turns the
+camera (`uvc`, `instar`). The other keys are the kind's own. One camera may stand in several sections, each with its size,
+rate and presets: a slow-motion one beside the everyday one.
+
+The config is the first of these that is there: `$MY_CAMERA_CONFIG`, `--config FILE`, `my-camera.conf`
+in the site's config directory (`CONFIG_SEARCH_DIR` in the site file), `~/.my-camera.conf`,
+`/etc/my-camera.conf`, `/usr/local/etc/my-camera.conf`. Where a site keeps a common and a machine's own
+file (`my-camera.conf.GLOBAL` and `my-camera.conf` in its config directory), both are read, key by key,
+the machine's own last.
+
+## What it keeps
+
+**The state directory** is `$DATA_BASE_DIR/<user>/my-camera` (without a site file
+`/var/db/<user>/my-camera`), readable by its user only: films, presets, logins and the app described below.
+
+**Beside a still or film**, under the same name: `.log`, all ffmpeg said; for a film `.times`, when it
+began and when in it the command ran. **A film can be looked at while it is made**, as `.part.mp4`, a second or
+two behind. A `.part.mp4` or `.part.jpg` that stays is one that was not finished; the film shows all but its last
+moments, after a power cut too.
+
+**Presets.** `save` keeps where the camera looks, for every kind of camera alike. A preset has a
+number and, if you like, a label, and is called by either. `save hopper` takes the lowest free number;
+`save 3` needs no label. Saving over one says what it was. A still, film or live picture that names a
+preset opens the picture first, then turns, and only once the camera has arrived is the still taken or
+the command started. A camera that does not arrive is an error, and nothing is taken. A label has
+letters, digits, `_`, `.` and `-`, not digits alone, and is no camera's name.
+
+Who keeps them depends on the camera:
+
+- **An INSTAR keeps them itself,** numbers 1 to 8. One saved here is in its own page and app, by the same
+  number and name, and one set there is a preset here. A name given there may have spaces: `my-camera aim
+  entrance "front door"`. Its home, park and alarm positions are preset numbers too: saving over such a
+  preset moves them.
+- **For a USB camera my-camera keeps them,** any number, as pan, tilt, zoom and focus. An OBSBOT has presets
+  of its own as well, set in OBSBOT Center; my-camera does not see those, nor OBSBOT Center these: another
+  program can set them only through its maker's SDK.
+
+## What to know of cameras that turn
+
+**An aim may not last.** Some cameras turn when they fall asleep or when their picture opens. Name
+a preset with the still, film or live picture to be sure of what it shows. my-camera turns a camera only
+for `aim`, for a preset so named and by the keys of `-V live`.
+
+**Placing a camera, and steering it by hand.** `my-camera -V live` writes the angles into the picture.
+With `pan` and `tilt` in the config every edge has a strip: green, yellow for the last 10 degrees, red
+once the camera is past that end, and beside it how many degrees are left. That is for orientation: it
+stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger angle looks to. That edge
+depends on how the camera stands and on `rotate`: turn it a little and see which way the view goes.
+
+The terminal it was started from takes the keys, the window need not be in front:
+
+| key | what it does |
+|---|---|
+| cursor keys | turn the view that way while they are held; the config's edges say which angle that is |
+| `1` to `9` | turn it to that preset |
+| `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
+| `q` | close the window |
+
+**An angle may stop short, a speed goes on.** A camera that comes to rest elsewhere is corrected, up to
+5 times: by short pushes at a slow speed where it can, else by sending the angle again. One that is
+still not there is an error. An OBSBOT Tiny 3 stops at tilt -59 by angle, although it reports -90 as its
+end; by speed it goes on to -90 and beyond. An angle you type is held to what the camera reports, a
+preset is not: wherever the camera looked when you saved it, there it is turned again.
+
+**A sleeping camera** ignores a turn and says it looks where it sleeps, which is what `list` then shows.
+So `aim` and `save` open its picture first, which wakes it, and keep nothing of that picture.
+
+**Every film ends with where the camera looked.** Some cameras turn by themselves (tracking,
+gestures) or are turned by another program. When the camera looks elsewhere at the end than when
+the film began, `film` says so: a WARNING, never a failure.
+
+**The login of a network camera** is one line, `user:password`, in `logins/<camera>` in the state directory
+or in the file `login_file` names, readable by you only (`chmod 600`). It is on no command line and in no
+other file, and my-camera takes it out of everything ffmpeg says before showing or logging it. Write it in
+an editor: `(umask 077; vi <file>)`. Give my-camera a user of its own on the camera, limited to live video
+and turning, without two-factor login. Whether such a user may also save presets is not known.
+
+**Away from home** a network camera is reached through your VPN, by the same address. Do not forward its
+ports to the internet instead: picture, commands and login travel unencrypted. INSTAR's own remote
+access (P2P) is for its app; no way in for other programs is described.
+
+**An INSTAR's angles are percent** of its range, not degrees: `my-camera aim entrance pan=50` is the middle.
+It turns by itself, too: after a restart, on an alarm and when its park timer ends. Two of its presets with
+the same view cannot be told apart: turning to one of them can end in "did not arrive".
+
+**macOS and the camera permission.** macOS gives camera and microphone only to an app that asks
+for them, so `picture = macos` films through `MyCamera.app`, which my-camera builds and signs
+itself. Its first film asks on that Mac's screen. Turning a camera over USB needs no permission.
+
+## What it prints
+
+```
+$ my-camera list
+CAMERA  THERE  PICTURE           CAN                  LOOKS AT
+desk *  yes    1080x1920 30 fps  pan tilt zoom focus  pan 30 tilt 0 zoom 0 focus auto
+nimbie  no     1600x1200 5 fps   -                    -
+
+$ my-camera list desk
+desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps
+  looks at  pan 30 tilt 0 zoom 0 focus auto
+  can       pan -130 to 130, tilt -90 to 90, zoom 0 to 100, focus 0 to 100 or auto
+  presets   1 hopper: pan 30 tilt -10 zoom 0 focus auto
+            2: pan 5 tilt 0 zoom 0 focus auto
+
+$ my-camera list entrance
+entrance: there, rtsp://192.0.2.20:554/livestream/11, its own size
+  looks at  pan 20 % tilt 50 % (preset 1)
+  can       pan 0 to 100 %, tilt 0 to 100 %
+  presets   in the camera itself, 1 to 8: its own page and app show the same
+            1 door
+            3 front yard
+
+$ my-camera aim pan=30 tilt=-10
+  desk: pan 30 tilt -10 [read back: 30, -10; 2.1 s]
+
+$ my-camera save hopper
+  desk: preset 1 hopper = pan 30 tilt -10 zoom 0 focus auto (was: hopper: pan 28 tilt -10 zoom 0 focus
+    auto)
+
+$ my-camera film hopper -- my-nimbie load
+  desk: pan 30 tilt -10 zoom 0 focus auto (preset 1 hopper) [read back: 30, -10, 0, auto; 0.4 s]
+  ... my-nimbie's own output ...
+  desk: /var/db/me/my-camera/films/2026-12-22/140210-desk.mp4 (18.2 MB, 1080x1920, ffmpeg [255])
+  desk: `my-nimbie load` ran from +4.3 s to +16.6 s of the film, rc 0
+
+$ my-camera live hopper
+  desk: pan 30 tilt -10 zoom 0 focus auto (preset 1 hopper) [read back: 30, -10, 0, auto; 0.0 s]
+  desk: live, until its window is closed (q)
+
+$ my-camera -V live
+  desk: live, until its window is closed (q)
+  in this terminal: cursor keys turn it, 1 to 9 recall a preset, s then 1 to 9 saves one, q closes
+  presets: 1 hopper, 2
+  save this view as 1 to 9 (Esc: do not save): 3
+  its label: letters, digits, _ . - (Return: none, Esc: do not save): tray
+  desk: preset 3 tray = pan 12 tilt -40 zoom 0 focus auto
+  presets: 1 hopper, 2, 3 tray
+```
+
+`ffmpeg [255]` is how ffmpeg ends when it is told to: the file is whole.
+
+The command's times count from where the film begins, its first sound or picture. `film --seconds N`
+films N seconds from the moment the camera stands still, and 2 s more. A Ctrl-C while a command is
+filmed is the command's. It ends a film of N seconds, whose part so far is kept; of a still it leaves
+nothing.
+
+## A new kind of camera
+
+One file, `picture_<kind>.py` or `control_<kind>.py`, beside the others, and its name in the list of
+files that are installed. The config's `picture = <kind>` finds it by its name; nothing else changes. It
+has a function `make(section)` that gives back a `Picture` or a `Control`, as `my_camera.py` describes
+them; a control may list the packages it needs in `NEEDS`.
+
+## Tests
+
+`my-camera --run-tests [FILTER]` runs them. No camera, USB device or app is touched: the camera on USB is a
+recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
+
+## Learned
+
+What outside sources taught, newest first, each with its source and when it was read.
+The OBSBOT Tiny 3 has a guide of its own, its manual and all that was measured on it:
+[OBSBOT-Tiny-3.md](OBSBOT-Tiny-3.md).
+
+### 2026-12-23 02:20  #FROM:ffmpeg 9.1 against a stand-in RTSP camera with a Digest login, H.264 and sound
+
+- The ffconcat text on standard input films it, sound included; the login is not in `ps`. A video begins
+  at the stream's next key frame: until then ffmpeg says `non-existing PPS 0 referenced` and `no frame!`, which
+  is no failure.
+- A `/`, `:`, `@` or space in the password has to be percent-encoded in the address.
+
+### 2026-12-23 02:06  #FROM:https://wiki.instar.com/en/1440p_Series_CGI_List/Features_Menu/PTZ/
+
+- **The preset numbers are 1 to 8**, in commands and in answers.
+- `getptzpreset&act=get` lists `set[1]="1"; name[1]="..."` to `set[8]`, `name[8]`: names, no angles.
+  `setptzpreset` also has `act=del` and `act=rename`.
+- `getptzstate` gives `pan`, `tilt`, `zoom` and `focus` in percent, -1 for what the model has not, and `index`:
+  the preset it stands at, else -1. An outdoor IN-9420 cannot say its pan and tilt.
+- Home (`home`), alarm (`alarmpos`) and park (`tp_index`, after 1 to 120 s) positions are preset numbers.
+  Presets need its self-calibration after a start (`selfdet`).
+- The login of its examples is HTTP basic authentication. Response numbers beside those below: 201 unknown
+  parameter, 202 invalid value, 204 unknown command, 208 parameter missing, 213 busy.
+
+### 2026-12-22 14:35  #FROM:ffmpeg 9.1 against stand-in cameras, and an OBSBOT Tiny 3 on macOS
+
+- **ffmpeg prints a network camera's whole address, password included, when it cannot open it**
+  ("Impossible to open 'rtsp://user:password@...'"), however it was given the address. Its output
+  has to be cleaned before it is shown or kept.
+- The ffconcat text also works on standard input (`-f concat -safe 0 -protocol_whitelist
+  pipe,rtsp,rtp,tcp,udp -i pipe:0`): no file is left behind, `ps` shows nothing, a percent-encoded
+  password is accepted. A line `option timeout 3000000` ends the wait for a camera that takes the
+  connection and never answers after 3 seconds.
+- In a script, a background ffmpeg reads nothing from the script's input unless it is handed over
+  (`exec 3<&0`, then `ffmpeg ... <&3 &`).
+- **A camera's first picture can come seconds after its first sound** (1.7 s): wait for a picture, not
+  for the film to begin.
+- **A Mac's camera and microphone can be named by the beginning of their names** (`-i "OBSBOT Tiny 3
+  Str:OBSBOT Tiny"`): no need to look their numbers up. A `:` separates the two, so a name is cut
+  before its own first `:`.
+
+### 2026-12-22 14:24  #FROM:https://wiki.instar.com/en/1440p_Series_CGI_List/Features_Menu/PTZ/ and https://wiki.instar.com/en/Frequently_Asked_Question/WQHD_Advanced_PTZ_Commands/
+
+- The INSTAR IN-8415 (2K+ series, indoor) is turned by `http://<camera>/param.cgi?cmd=...`:
+
+  | what | command |
+  |---|---|
+  | go to a position, 0 to 100 percent of its range | `gotoRelPosition&pan=50&tilt=0` |
+  | read it back | `getptzstate`: `pan="20"; tilt="50"; index="1"` (index: the preset, -1: none) |
+  | 8 presets | `setptzpreset&act=set&index=2&name=x`, `getptzpreset&act=goto&index=2`, `act=get` lists |
+  | turn until told, or for a time | `ptzmove&left=0&timeout=3` |
+
+- Zoom and focus: not on this model. Percent, not degrees.
+- An answer carries `response="200"` in its text; errors too (211 no permission, 217 not supported,
+  218 address blocked, 219 insufficient rights).
+- It can turn by itself: a park timer (`setptztimerpreset`), a home position after a restart
+  (`setptzattr&movehome=1`), an alarm position.
+
+### 2026-12-22 14:24  #FROM:https://wiki.instar.com/en/Indoor_Cameras/IN-8415_WQHD/Video_Streaming/
+
+- Three streams: `rtsp://<user>:<password>@<camera>:554/livestream/11`, `/12`, `/13`. Which is the
+  biggest is not said. RTSP over TLS is not mentioned.
+- A still: `http://<camera>/snap.cgi?chn=11`, with HTTP basic authentication or the login in the
+  query. MJPEG: `/livestream/11?action=play&media=mjpeg`.
+
+### 2026-12-22 14:24  #FROM:https://wiki.instar.com/en/Internet_Access/Point_to_Point/
+
+- The InstarVision app reaches a camera from outside by P2P, without a forwarded port. The page is
+  about the app only: no protocol, port or interface for other programs is described there, nor on
+  any other page read. It is slower and does not carry the web interface.
+
+### 2026-12-22 14:24  #FROM:https://wiki.instar.com/en/Quick_Installation/ONVIF/
+
+- The 2K+ series speaks ONVIF 2.4, Profile S. Which turning operations it has, its port and its
+  login are not said there.
+
+### 2026-12-22 14:24  #FROM:https://wiki.instar.com/en/Frequently_Asked_Question/WQHD_User_Permissions/ and .../WQHD_2fa_Authentication/
+
+- A camera user can be limited to the RTSP stream, to live video, or to live video and turning,
+  each without the settings menus. Two-factor login is switched per user; whether it also blocks
+  a program's login is not said.
+
+### 2026-12-22 14:24  #FROM:https://www.instar.com/de_DE/in-8415-2k-wifi-white-ip-camera.html
+
+- IN-8415: up to 2560x1440 at 30 fps, H.265, H.264 or MJPEG; pan 350 and tilt 100 degrees.
+
+### 2026-12-22 13:26  #FROM:ffmpeg 9.1 against a stand-in RTSP camera (a socket)
+
+- ffmpeg opens an `rtsp://user:password@host/...` address written in an ffconcat file
+  (`-f concat -safe 0 -protocol_whitelist file,rtsp,rtp,tcp,udp -i <file>`), answers the camera's
+  Digest challenge, and its command line in `ps` shows the file's name only.
+- Its RTSP listening mode (`-rtsp_flags listen`) does not start: "Value -1000.000000 for parameter
+  'listen_timeout' out of range". It cannot stand in for a camera in a test.
+
+### 2026-12-20 01:58  #FROM:my-nimbie's filmed runs of 2026-12-18 to 2026-12-20 (a Logitech 046D:0991, ffmpeg's avfoundation input, macOS)
+
+- **A camera's number is not stable**: the USB and the built-in camera swap theirs. Its name is.
+  This Logitech is `USB Camera VID:1133 PID:2449`, its microphone `Unknown USB Audio Device`.
+- **Sound and picture stay together at 1600x1200 and 5 fps** with no extra option (200 s: 999
+  frames). At 960x720 and 15 fps the sound was dropped, unless `-use_wallclock_as_timestamps 1` and
+  `-r 15` were given: the first frame's time and the others' come from two clocks.
+- **When a film began**: ffmpeg's log gives its input's `start:` in seconds of host uptime
+  (`CLOCK_UPTIME_RAW`), the earliest stream's; here the sound's, 0.07 s before the first picture.
+  That the frames are stamped with `mach_absolute_time` is a guess.
+- **Ending a film**: a TERM to ffmpeg finishes the file; its exit status is then 255.
+- **A still needs about 2 seconds** of picture first: exposure and autofocus settle in that time.
+- **This Logitech has no focus and no exposure control**, neither for macOS nor over USB: it is
+  focused by its distance.
+
+### 2026-12-18 23:00  #FROM:macOS and an ffmpeg started from a shell
+
+- macOS gives camera and microphone only to an app that declares them
+  (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`) and that `open` started. An ffmpeg
+  from a shell opens the camera, gets no picture, hangs and does not react to a TERM.
+- An app signed ad hoc is enough (`codesign -s - --force --deep`). A new or rebuilt one asks once,
+  on that Mac's own screen.

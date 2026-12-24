@@ -1,0 +1,266 @@
+"""control = uvc: turns, zooms and focuses a USB camera with the standard requests of the USB video
+class (UVC), on the device's default control endpoint.
+
+No interface is claimed: macOS holds the camera's, and a claim ends in "Access denied". So pyusb's
+backend is used directly; its Device.ctrl_transfer claims first."""
+
+from __future__ import annotations
+
+import array
+import contextlib
+import dataclasses
+import importlib
+import re
+import struct
+import time
+from collections.abc import Callable, Generator, Iterable
+from dataclasses import dataclass
+from typing import Final, Protocol, cast
+
+from my_camera import Axis, Clock, Err, Pose, Range, Section
+
+NEEDS: Final = ("pyusb",)   # macOS offers no command for USB control requests
+
+GET_CUR, GET_MIN, GET_MAX, GET_INFO, SET_CUR = 0x81, 0x82, 0x83, 0x86, 0x01
+CAN_BE_SET: Final = 0x02    # in GET_INFO's answer
+TIMEOUT_MS: Final = 1000
+SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
+GETS_GOING: Final = 0.1     # seconds of a push in which nothing moves yet
+LONGEST: Final = 3.0        # seconds, for a camera nothing is known of yet
+LEARN_FROM: Final = 3       # degrees: a push meant to go less says nothing, read in whole degrees
+
+
+class DeviceDescriptor(Protocol):
+    idVendor: int
+    idProduct: int
+
+
+class Backend(Protocol):
+    """What is used of pyusb's backend."""
+    def enumerate_devices(self) -> Iterable[object]: ...
+    def get_device_descriptor(self, dev: object) -> DeviceDescriptor: ...
+    def open_device(self, dev: object) -> object: ...
+    def close_device(self, dev_handle: object) -> None: ...
+    def ctrl_transfer(self, dev_handle: object, bmRequestType: int, bRequest: int, wValue: int, wIndex: int,
+                      data: array.array[int], timeout: int) -> int: ...
+
+
+def libusb() -> Backend | None:
+    """pyusb's backend; None: there is no libusb for it."""
+    return cast("Backend | None", importlib.import_module("usb.backend.libusb1").get_backend())
+
+
+@dataclass(frozen=True)
+class Knob:
+    """One control of a UVC camera terminal: its bit in the terminal's bmControls, its selector, and
+    how its value is laid out; UNIT: how many of its steps are one of the numbers we print."""
+    name: str
+    bit: int
+    selector: int
+    layout: str
+    unit: int = 1
+
+
+PANTILT: Final = Knob("pan and tilt", 11, 0x0D, "<ii", 3600)    # in 1/3600 of a degree
+BY_SPEED: Final = Knob("pan and tilt by speed", 12, 0x0E, "<bBbB")   # each: which way (-1, 1; 0 stops), how fast
+ZOOM: Final = Knob("zoom", 9, 0x0B, "<H")
+FOCUS: Final = Knob("focus", 5, 0x06, "<H")
+AUTOFOCUS: Final = Knob("autofocus", 17, 0x08, "<B")
+
+
+@dataclass(frozen=True)
+class Terminal:
+    """The camera's own part of the USB device: where its requests go, and which knobs it lists."""
+    interface: int
+    unit: int
+    controls: int
+
+    def lists(self, knob: Knob) -> bool:
+        return bool(self.controls >> knob.bit & 1)
+
+
+def camera_terminal(config: bytes) -> Terminal | None:
+    """The first camera terminal in CONFIG, a whole USB configuration descriptor; None: it has none."""
+    at, interface = 0, None
+    while at + 2 <= len(config) and config[at] >= 2:
+        d = config[at:at + config[at]]
+        if d[1] == 0x04:                                        # an interface: video, its control part?
+            interface = d[2] if (d[5], d[6]) == (0x0E, 0x01) else None
+        elif interface is not None and d[1:3] == b"\x24\x02" and d[4:6] == b"\x01\x02":
+            return Terminal(interface, d[3], int.from_bytes(d[15:15 + d[14]], "little"))
+        at += len(d)
+    return None
+
+
+class Uvc:
+    """One USB camera, by its vendor and product ID. The device is opened for each question and
+    closed after it, so that nothing is held while a film runs."""
+
+    def __init__(self, section: Section, backend: Callable[[], Backend | None] = libusb, clock: Clock = time) -> None:
+        self._camera = section.camera
+        self._usb = section.get("usb").lower()
+        self._backend = backend
+        self._clock = clock
+        self._terminal: Terminal | None = None
+        self._ranges: dict[Axis, Range] | None = None
+        # degrees a second of a push, < 0: it lowers the number, as the pan of a Tiny 3 does; learned
+        self._rate: dict[Axis, float] = {"pan": -15, "tilt": 15}
+        self._pushed: dict[Axis, tuple[float, float]] = {}          # from where, and for how long, < 0: the other way
+        if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", self._usb):
+            raise section.bad("029", "usb", "<vendor>:<product>, four hex digits each (3564:ff02)")
+
+    def others(self) -> str:
+        return "its own tracking or gesture control, or another program (OBSBOT Center?)"
+
+    def presets(self) -> None:
+        """The requests of the USB video class know none; an OBSBOT's own are its maker's to set."""
+
+    def ranges(self) -> dict[Axis, Range]:
+        if self._ranges is None:
+            with self._opened() as ask:
+                self._ranges = self._asked_ranges(ask)
+        return self._ranges
+
+    def pose(self) -> Pose:
+        can = self.ranges()
+        with self._opened() as ask:
+            pan, tilt = ask.get(GET_CUR, PANTILT) if "pan" in can else (None, None)
+            zoom = ask.get(GET_CUR, ZOOM)[0] if "zoom" in can else None
+            focus = ask.get(GET_CUR, FOCUS)[0] if "focus" in can else None
+            if "focus" in can and can["focus"].auto and ask.get(GET_CUR, AUTOFOCUS)[0]:
+                return Pose(pan, tilt, zoom, "auto")
+            return Pose(pan, tilt, zoom, focus)
+
+    def move(self, to: Pose) -> None:
+        can = self.ranges()
+        self._pushed.clear()
+        with self._opened() as ask:
+            if to.pan is not None or to.tilt is not None:       # one request holds both
+                pan, tilt = ask.get(GET_CUR, PANTILT)
+                # Where it is comes first: the Tiny 3 ignores the value it last followed, also when it has
+                # moved since, as it does in its sleep
+                ask.set(PANTILT, pan, tilt)
+                ask.set(PANTILT, pan if to.pan is None else to.pan, tilt if to.tilt is None else to.tilt)
+            if to.zoom is not None:
+                ask.set(ZOOM, to.zoom)
+            if to.focus == "auto":
+                ask.set(AUTOFOCUS, 1)
+            elif to.focus is not None:
+                if can["focus"].auto:
+                    ask.set(AUTOFOCUS, 0)
+                ask.set(FOCUS, to.focus)
+
+    def correct(self, to: Pose) -> None:
+        """By speed, one push for each axis, where the camera can. An angle does not take the Tiny 3 past
+        tilt -59; by speed it goes on, straight down and beyond."""
+        with self._opened() as ask:
+            fastest = ask.get(GET_MAX, BY_SPEED) if ask.can_set(BY_SPEED) else ()
+        if not fastest:
+            self.move(to)
+            return
+        if to.pan is not None:
+            self._push("pan", to.pan, int(fastest[1]))
+        if to.tilt is not None:
+            self._push("tilt", to.tilt, int(fastest[3]))
+        if (rest := dataclasses.replace(to, pan=None, tilt=None)).values():
+            self.move(rest)
+
+    def _push(self, axis: Axis, to: float, fastest: int) -> None:
+        """Turns AXIS towards TO by one push, as long as it takes. How far a second gets it, and which way
+        is up, a camera does not say, and the way changes with how it is mounted: the last push told."""
+        with self._opened() as ask:
+            now = ask.get(GET_CUR, PANTILT)[0 if axis == "pan" else 1]
+            if axis in self._pushed:
+                before, lasted = self._pushed.pop(axis)
+                if abs(lasted * self._rate[axis]) >= LEARN_FROM:
+                    self._rate[axis] = (now - before) / lasted if abs(now - before) > 1 else -self._rate[axis]
+            lasts = max(-LONGEST, min(LONGEST, (to - now) / self._rate[axis]))
+            self._pushed[axis] = now, lasts
+            way, fast = (1 if lasts > 0 else -1), max(1, fastest // SLOW)
+            try:
+                ask.set(BY_SPEED, *((way, fast, 0, 0) if axis == "pan" else (0, 0, way, fast)))
+                self._clock.sleep(GETS_GOING + abs(lasts))
+            finally:                                            # a Ctrl-C too: it would turn on to its end
+                ask.set(BY_SPEED, 0, 0, 0, 0)
+
+    def _asked_ranges(self, ask: Asker) -> dict[Axis, Range]:
+        """The axes the camera lists and lets be set, each with the limits it reports."""
+        can = ask.can_set
+        found: dict[Axis, Range] = {}
+        axes: tuple[tuple[Knob, tuple[Axis, ...]], ...] = (
+            (PANTILT, ("pan", "tilt")), (ZOOM, ("zoom",)), (FOCUS, ("focus",)))
+        for knob, names in axes:
+            if can(knob):
+                lows, highs = ask.get(GET_MIN, knob), ask.get(GET_MAX, knob)
+                for name, low, high in zip(names, lows, highs):
+                    found[name] = Range(low, high, "", auto=name == "focus" and can(AUTOFOCUS))
+        return found
+
+    @contextlib.contextmanager
+    def _opened(self) -> Generator[Asker]:
+        """The device, open; every failure of USB inside becomes the tool's error."""
+        backend = self._backend()
+        if backend is None:
+            raise Err("032", f"{self._camera}: pyusb finds no libusb, which turns a camera over USB", 1,
+                      "brew install libusb")
+        try:
+            device = next((d for d in backend.enumerate_devices() if self._is_mine(backend, d)), None)
+            if device is None:
+                raise Err("033", f"{self._camera}: no USB device {self._usb}", 1,
+                          f"plugged in? -- else name it in [camera {self._camera}] usb")
+            handle = backend.open_device(device)
+            try:
+                if self._terminal is None:
+                    self._terminal = camera_terminal(config_descriptor(backend, handle)) or Terminal(0, 0, 0)
+                yield Asker(backend, handle, self._terminal)
+            finally:
+                backend.close_device(handle)
+        except OSError as e:                                    # pyusb's USBError is one
+            raise Err("034", f"{self._camera}: USB device {self._usb} does not answer: {e}", 1,
+                      "unplugged, or held by another program?") from e
+
+    def _is_mine(self, backend: Backend, device: object) -> bool:
+        d = backend.get_device_descriptor(device)
+        return f"{d.idVendor:04x}:{d.idProduct:04x}" == self._usb
+
+
+def config_descriptor(backend: Backend, handle: object) -> bytes:
+    """The device's whole configuration descriptor: its first 9 bytes say how long it is."""
+    def read(size: int) -> bytes:
+        data = array.array("B", bytes(size))
+        return data[:backend.ctrl_transfer(handle, 0x80, 0x06, 0x0200, 0, data, TIMEOUT_MS)].tobytes()
+    return read(int.from_bytes(read(9)[2:4], "little"))
+
+
+@dataclass(frozen=True)
+class Asker:
+    """The requests to one open camera, in the numbers we print."""
+    backend: Backend
+    handle: object
+    terminal: Terminal
+
+    def _transfer(self, kind: int, request: int, knob: Knob, data: array.array[int]) -> None:
+        self.backend.ctrl_transfer(self.handle, kind, request, knob.selector << 8,
+                                   self.terminal.unit << 8 | self.terminal.interface, data, TIMEOUT_MS)
+
+    def can_set(self, knob: Knob) -> bool:
+        return self.terminal.lists(knob) and bool(self.info(knob) & CAN_BE_SET)
+
+    def info(self, knob: Knob) -> int:
+        data = array.array("B", bytes(1))
+        self._transfer(0xA1, GET_INFO, knob, data)
+        return data[0]
+
+    def get(self, request: int, knob: Knob) -> tuple[float, ...]:
+        data = array.array("B", bytes(struct.calcsize(knob.layout)))
+        self._transfer(0xA1, request, knob, data)
+        return tuple(value / knob.unit for value in struct.unpack(knob.layout, data.tobytes()))
+
+    def set(self, knob: Knob, *values: float) -> None:
+        raw = struct.pack(knob.layout, *(round(value * knob.unit) for value in values))
+        self._transfer(0x21, SET_CUR, knob, array.array("B", raw))
+
+
+def make(section: Section) -> Uvc:
+    """The control a config section with `control = uvc` names."""
+    return Uvc(section)
