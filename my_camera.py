@@ -713,6 +713,14 @@ def only(pose: Pose, axes: Iterable[Axis]) -> Pose:
     return dataclasses.replace(pose, **{axis: None for axis in set(AXES) - set(axes)})
 
 
+def kept(was: Pose, now: Pose) -> Pose:
+    """NOW, for a preset that was WAS: an axis still in its place keeps its number. A camera that stops 1
+    degree off would else take the preset along by that degree at every save."""
+    here, moved = now.values(), apart(was, now)
+    same = {axis: value for axis, value in was.values().items() if axis in here and axis not in moved}
+    return dataclasses.replace(now, **same)
+
+
 def view_text(pose: Pose, ranges: Mapping[Axis, Range]) -> str:
     """Where POSE looks, whatever preset that is; "": it says only which preset."""
     return pose_text(view, ranges) if (view := only(pose, TYPED)).values() else ""
@@ -891,7 +899,8 @@ def save_view(camera: Camera, control: Control, number: int, label: str, clock: 
         raise Err("074", f"{camera.name} still turns after {SETTLE_LIMIT:.0f} s: nothing was saved", 1, control.others())
     if not look.pose.values():
         raise Err("058", f"{camera.name} cannot say where it looks: there is nothing to save")
-    was, now = camera.presets.get(str(number)), Preset(number, label, look.pose)
+    was = camera.presets.get(str(number))
+    now = Preset(number, label, kept(was.pose, look.pose) if was else look.pose)
     camera.presets.save(now)
     before = ": ".join(filter(None, (was.label, view_text(was.pose, can)))) or "without a label" if was else ""
     OUT.say(f"  {camera.name}: preset {now} = {view_text(now.pose, can)}" + (f" (was: {before})" if was else ""))
@@ -3661,6 +3670,19 @@ def t_save(w: World, check: Checks) -> None:
     check.has("a preset file that is none is named", "[1] ERROR 036 [1]: ", w.run("aim", "hopper").all())
 
 
+def t_save_again(w: World, check: Checks) -> None:
+    """2026-12-22 18:02, a Tiny 3 sent to tilt -59: it said -58, and `save` kept that; turned there it said
+    -57. Each aim and save moved the preset another degree."""
+    w.usb_is(usb_state(-3, -58))
+    w.run("save", "hopper")
+    w.usb_is(usb_state(-3, -57))                # aim hopper: it stops 1 degree off
+    check.has("a view that is the preset's still leaves its numbers", "desk: preset 1 hopper = pan -3 tilt -58 zoom 0 "
+              "focus auto (was: hopper: pan -3 tilt -58 ", w.run("save", "hopper").all())
+    w.usb_is(usb_state(20, -57))
+    check.has("an axis turned away is saved anew, the other stays", "desk: preset 1 hopper = pan 20 tilt -58 ",
+              w.run("save", "hopper").all())
+
+
 def t_save_past_its_range(w: World, check: Checks) -> None:
     """2026-12-23, a Tiny 3 above a DVD loader, its USB cable in the way of any other place: it looked at tilt
     -93, past the -90 it reports, and v0.4 refused to save that."""
@@ -3991,7 +4013,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
     t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_killed,
-    t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_past_its_range, t_bounds,
+    t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 

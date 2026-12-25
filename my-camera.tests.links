@@ -54,6 +54,7 @@ write_trace	unexpected	the trace is in a file
 cmd_take	wrong use	how long, and which camera
 cmd_aim	aim words	every way its words are wrong
 cmd_save	save	kept, said, refused
+save_view	save again	a camera that stops 1 degree off
 check_aim	aim	an axis or a number the camera does not report
 correct	uvc by speed	an angle stops at tilt -59, pushes by speed go on
 _push	ctrl c turning	a Ctrl-C during a push stops the camera

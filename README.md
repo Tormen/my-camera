@@ -109,7 +109,8 @@ moments, after a power cut too.
 
 **Presets.** `save` keeps where the camera looks, for every kind of camera alike. A preset has a
 number and, if you like, a label, and is called by either. `save hopper` takes the lowest free number;
-`save 3` needs no label. Saving over one says what it was. A still, film or live picture that names a
+`save 3` needs no label. Saving over one says what it was; an axis that still stands there, to 1 degree,
+keeps its number, as some cameras stop 1 degree off. A still, film or live picture that names a
 preset opens the picture first, then turns, and only once the camera has arrived is the still taken or
 the command started. A camera that does not arrive is an error, and nothing is taken. A label has
 letters, digits, `_`, `.` and `-`, not digits alone, and is no camera's name.
