@@ -45,8 +45,8 @@ from types import FrameType, TracebackType
 from typing import Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.9"
-SCRIPT_COMMIT: Final = "d8e1f989f8"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.10"
+SCRIPT_COMMIT: Final = "2693ea2293"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
@@ -1960,7 +1960,7 @@ class StandInUsb:
     Tiny 3, while no picture is open (`awake`, made by the stand-in ffmpeg) it is at pan -81, and a
     request to turn is accepted and does nothing. As the Tiny 3, an angle takes it down to tilt -59 only,
     a speed further, and a speed's pan goes the other way round, and moves nothing in its first 0.1 s;
-    `held`: no speed moves it. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
+    `held`: no speed moves it. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
     wherever it looks by then. NOW: the time it goes by."""
 
     def __init__(self, file: Path, now: Callable[[], float] = time.time) -> None:
@@ -2020,6 +2020,10 @@ class StandInUsb:
         return len(answer)
 
     def _now(self, state: dict[str, float], selector: int) -> bytes:
+        if selector == 0x0B and state.get("glides") and "11" in state:
+            way = state["11"] - state["zoom_from"]
+            gone = min(abs(way), state["glides"] * (self._time() - state["zoom_at"]))
+            return int(state["zoom_from"] + (gone if way > 0 else -gone)).to_bytes(2, "little")
         if selector != 0x0D:
             return bytes.fromhex(TINY3_SAYS[selector][0x81]) if (key := f"{selector}") not in state else \
                 int(state[key]).to_bytes(len(TINY3_SAYS[selector][0x81]) // 2, "little")
@@ -2039,6 +2043,8 @@ class StandInUsb:
 
     def _set(self, state: dict[str, float], selector: int, data: bytes) -> None:
         if selector not in (0x0D, 0x0E):
+            if selector == 0x0B:
+                state["zoom_from"], state["zoom_at"] = int.from_bytes(self._now(state, selector), "little"), self._time()
             state[f"{selector}"] = int.from_bytes(data, "little")
             return
         if self._asleep(state):
@@ -3525,6 +3531,11 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     check("...and T shows it again", stands("rotate 90 Text off h: all keys"), line())
     press("z", "+")
     check("+ zooms in", stands("zoom 2 focus") and usb("11") == 2, w.looks())
+    w.usb_is(json.dumps({**w.looks(), "11": 40, "zoom_from": 40, "zoom_at": time.time(), "glides": 30}))
+    time.sleep(5.1)                                         # what was sent before is over
+    press("d", "+")
+    check("+ while the zoom is still on its way: from where it was sent, not from where it is by then: \"the steps are completely irradical\"",
+          wait_for(lambda: usb("11") == 2, 10) and stands("zoom 2 focus"), (w.looks(), line()))
     press("a")
     check("what the camera cannot do by itself is said", stands("zoom is set by hand only"), line())
     press("f", "a")

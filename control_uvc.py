@@ -27,6 +27,7 @@ TIMEOUT_MS: Final = 1000
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
 GETS_GOING: Final = 0.1     # seconds of a push in which nothing moves yet
 LONGEST: Final = 3.0        # seconds, for a camera nothing is known of yet
+GLIDES: Final = 5.0             # seconds until a setting has surely got to where it was sent
 LEARN_FROM: Final = 3       # degrees: a push meant to go less says nothing, read in whole degrees
 
 
@@ -139,6 +140,7 @@ class Uvc:
         self._ranges: dict[Axis, Range] | None = None
         # degrees a second of a push, < 0: it lowers the number, as the pan of a Tiny 3 does; learned
         self._rate: dict[Axis, float] = {"pan": -15, "tilt": 15}
+        self._sent: dict[str, tuple[float, float]] = {}             # a setting's value, and when it was sent
         self._pushed: dict[Axis, tuple[float, float]] = {}          # from where, and for how long, < 0: the other way
         if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", self._usb):
             raise section.bad("029", "usb", "<vendor>:<product>, four hex digits each (3564:ff02)")
@@ -171,6 +173,9 @@ class Uvc:
             for kept in SETTINGS:
                 if ask.can_set(kept.knob):
                     value, low, high, step, usual = (ask.get(request, kept.knob)[0] for request in (GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF))
+                    sent, at = self._sent.get(kept.knob.name, (value, 0))
+                    if self._clock.monotonic() - at < GLIDES:   # the zoom of a Tiny 3 says where it is on its way there
+                        value = sent
                     auto = ask.get(GET_CUR, kept.auto)[0] != kept.by_hand if kept.auto and ask.can_set(kept.auto) else None
                     found.append(Setting(kept.knob.name, value, low, high, max(1, step), usual, auto, kept.words))
         return found
@@ -184,6 +189,7 @@ class Uvc:
                 ask.set(kept.auto, itself if value is True else kept.by_hand)
             if not isinstance(value, bool):
                 ask.set(kept.knob, value)
+                self._sent[name] = value, self._clock.monotonic()
 
     def move(self, to: Pose) -> None:
         can = self.ranges()

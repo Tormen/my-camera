@@ -259,6 +259,10 @@ recording of a real one, a network camera a stand-in on this machine, built from
 
 ## Learned
 
+### 2026-12-26 23:10  #FROM:an OBSBOT Tiny 3, its zoom sent to a value and asked over and over
+- The zoom glides, about 30 of its 100 a second, and says where it is by then, not where it was sent: a step counted
+  from what it says goes wrong while it is on its way.
+
 ### 2026-12-26 22:50  #FROM:an OBSBOT Tiny 3, its autofocus switched off and on while it was filmed
 - Focus by hand is a value of its own: the camera reports the one last set, whatever its autofocus has found, and goes
   to that when autofocus ends; one sent while autofocus is on is ignored. Where its autofocus is, it does not say. Back
