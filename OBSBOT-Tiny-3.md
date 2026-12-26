@@ -35,7 +35,7 @@ and turns it with `control = uvc` ([README](README.md), "The config").
 - **On its side it gives a portrait picture**, upright with `rotate = 90`. Software cannot make a landscape
   picture of it: the same picture would only lie on its side. For landscape the camera itself is
   turned a quarter on its mount. Choose by what is filmed: the long side goes along the long side.
-- **Its picture is set with the keys of `my-camera live`:** `+` and `-`, `c` for the next setting. Over USB it lets
+- **Its picture is set with the keys of `my-camera live`:** one chooses each setting, `+` and `-` change it. Over USB it lets
   these be changed, its default in brackets: zoom 0 to 100 (0), focus 0 to 100 (automatic), exposure 1 to 2500
   (automatic; by hand 330), gain 1 to 128 (1), white balance 2000 to 10000 K in steps of 100 (automatic; by hand
   5000), backlight 0 to 18 (9), brightness, contrast, saturation, hue and sharpness 0 to 100 (50), flicker off,

@@ -181,10 +181,13 @@ class Setting:
             by = max(self.step, round((self.high - self.low) / 50 / self.step) * self.step)
         return min(self.high, max(self.low, self.value + (by if up else -by)))
 
+    @property
+    def now(self) -> str:
+        """How it stands, in a word."""
+        return "auto" if self.auto else self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
+
     def __str__(self) -> str:
-        now = self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
-        return (f"{self.name} {'automatic' if self.auto else now}"
-                + ("" if self.words or self.auto else f" ({number(self.low)} to {number(self.high)})"))
+        return f"{self.name} {self.now}" + ("" if self.words or self.auto else f" ({number(self.low)} to {number(self.high)})")
 
 
 @dataclass(frozen=True)
@@ -2149,15 +2152,20 @@ def say(**what):
 def put(name, text):
     with open(f"{S}/{name}.new", "w") as file: file.write(text)
     os.replace(f"{S}/{name}.new", f"{S}/{name}")
+def blur():
+    # as a Tiny 3 over a desk was measured: sharp with its lens at 26, or wherever its autofocus has it
+    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    return 4.1 if usb.get("8", 1) else 4.1 + abs(usb.get("6", 100) - 26) * 0.33
 def do(told):
-    c = told["command"]
+    c, data = told["command"], None
     with open(f"{S}/told_mpv", "a") as file: file.write(json.dumps(c) + chr(10))
     if isinstance(c, dict): put("over", c["data"])
     elif c[0] == "keybind": bound[c[1]] = c[2]
     elif c[0] == "observe_property": say(event="property-change", id=c[1], name=c[2], data={"w": 1080, "h": 1440})
     elif c[0] == "screenshot-to-file" and not lens: open(c[1], "w").write("a picture")
     elif c[:2] == ["set_property", "stream-record"] and c[2]: open(c[2], "w").write("a film")
-    say(request_id=told.get("request_id", 0), error="error running command" if lens and "screenshot-to-file" in c else "success")
+    elif c == ["get_property", "vf-metadata/blur"]: data = {"lavfi.blur": f"{blur()}"}
+    say(request_id=told.get("request_id", 0), data=data, error="error running command" if lens and "screenshot-to-file" in c else "success")
 while not os.path.exists(f"{S}/close"):
     for i, fd in enumerate((0, its.fileno())):
         if select.select([fd], [], [], 0.02)[0]:
@@ -3490,40 +3498,59 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         return wait_for(lambda: words in w.over(), 20)
     def usb(key: str) -> float | None:
         return w.looks().get(key)
-    check("what + and - change stands there from the start, and how to see the keys", says("+ -  zoom 0 (0 to 100)     h: all keys"), w.over())
+    def line() -> str:
+        """The line that says how all is set, the last text over the picture, without what is ASS in it."""
+        return " ".join(re.sub(r"\{[^}]*\}", "", w.over()).split())
+    def stands(words: str) -> bool:
+        return wait_for(lambda: words in line(), 20)
+    check("how all is set stands there from the start, whatever is chosen, and how to see the keys", stands(
+        "zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
+        "flicker off rotate 90 Text off h: all keys"), line())
     check("without -V no angles lie over it", "to go" not in w.over(), w.over())
     check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
     press("h")
-    listed = says("turn the picture: portrait, landscape") and w.over()
-    check("h shows the keys, and all that c goes through", listed and "zoom, focus, exposure, gain, white" in listed and "flicker" in listed, listed)
+    listed = says("}turn the picture: rotate 90") and w.over()
+    check("h shows every key, each setting with its own and as it stands: \"without c ...\"", listed and all(
+        f"}}{key}\n" in listed and f"}}{what}" in listed for key, what in (("z", "zoom 0 (0 to 100)"), ("f", "focus auto"), ("n", "contrast 50 (0 to 100)"),
+                                                                    ("l", "flicker off"), ("m", "make a film"))) and "next setting" not in listed, listed)
+    press("f")
+    check("a setting chosen while they are shown: they say what + - a d do to it now", says("}focus: by hand") and "}focus: more, less" in w.over(), w.over())
     press("h")
-    check("...and h again takes them away", wait_for(lambda: "portrait, landscape" not in w.over(), 20))
-    press("+")
-    check("+ zooms in", says("zoom 2 (0 to 100)") and usb("11") == 2, w.looks())
+    check("...and h again takes them away", stands("rotate 90 Text off h: all keys"), line())
+    press("T")
+    check("T takes the text away: \"T = text off ... to toggle the on-screen status on/off\"", wait_for(lambda: line() == "", 20), line())
+    press("z", "a")
+    check("...what a key answers is seen all the same", stands("zoom is set by hand only") and "exposure" not in line(), line())
+    press("T")
+    check("...and T shows it again", stands("rotate 90 Text off h: all keys"), line())
+    press("z", "+")
+    check("+ zooms in", stands("zoom 2 focus") and usb("11") == 2, w.looks())
     press("a")
-    check("what the camera cannot do by itself is said", says("zoom is set by hand only"), w.over())
-    press("c")
-    check("c is the next one, and a hands it back and forth", says("focus automatic") and (press("a"), says("focus 100 (0 to 100)"))[1] and usb("8") == 0, w.looks())
+    check("what the camera cannot do by itself is said", stands("zoom is set by hand only"), line())
+    press("f", "a")
+    check("a takes the focus by hand where the camera had it: \"auto-focus toggle should not blur\"", wait_for(lambda: "as sharp as it was" in line(), 60)
+          and usb("8") == 0 and abs((usb("6") or 0) - 26) <= 1, (w.looks(), line()))
     press("a")
-    says("focus automatic")
-    press("c")
-    check("exposure is automatic as well", says("exposure automatic"), w.over())
+    check("...and hands it back: \"'a' does NOT toggle auto-focus (only off)\"", stands("focus auto exposure") and usb("8") == 1, (w.looks(), line()))
+    held = usb("6") or 0
     press("-")
-    check("- takes it by hand, a quarter less light", says("exposure 248 (1 to 2500)") and (usb("2"), usb("4")) == (1, 248), w.looks())
+    check("- while it is automatic: by hand from then on, from where the camera had it", wait_for(lambda: usb("6") == held - 2, 20)
+          and stands(f"focus {number(held - 2)} exposure") and usb("8") == 0, (held, w.looks(), line()))
     press("d")
-    check("d gives it back to the camera, in the way that camera has", says("exposure automatic") and usb("2") == 2, w.looks())
-    for name in ("gain 19 (1 to 128)", "white balance automatic", "backlight 9 (0 to 18)", "brightness 50 (0 to 100)"):
-        press("c")
-        check(f"...{name}", says(name), w.over())
-    press("+")
-    says("brightness 52")
+    stands("focus auto exposure")
+    press("x", "-")
+    check("- takes the exposure by hand, a quarter less light", stands("exposure 248 gain") and (usb("2"), usb("4")) == (1, 248), w.looks())
     press("d")
-    check("d is the camera's own default", says("brightness 50") and usb("picture 2") == 50, w.looks())
-    for name in ("contrast 50", "saturation 50", "hue 50", "sharpness 50", "flicker off"):
-        press("c")
-        says(name)
-    press("+")
-    check("a setting of words goes by words", says("flicker 50 Hz") and usb("picture 5") == 1, w.looks())
+    check("d gives it back to the camera, in the way that camera has", stands("exposure auto") and usb("2") == 2, w.looks())
+    press("i", "+")
+    stands("brightness 52")
+    press("d")
+    check("d is the camera's own default", stands("brightness 50") and usb("picture 2") == 50, w.looks())
+    for key, name in (("g", "gain"), ("b", "white balance"), ("k", "backlight"), ("n", "contrast"), ("u", "saturation"), ("e", "hue"), ("p", "sharpness")):
+        press(key)
+        check(f"{key} chooses {name}, which stands on a background of its own", wait_for(lambda: any(name in re.sub(r"\{[^}]*\}", "", part.split("{\\3c&H000000&")[0]) for part in w.over().split("&\\bord7}")[1:]), 20), w.over())
+    press("l", "+")
+    check("a setting of words goes by words", stands("flicker 50 Hz") and usb("picture 5") == 1, w.looks())
     press("r")
     check("r turns the picture, and says what keeps it so", says("for film and still too: rotate = 180 in the config")
           and '["set_property", "video-rotate", 90]' in told.read_text(), w.over())
@@ -3535,17 +3562,17 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     w.program("ffmpeg.real", 'for a; do :; done\necho "$*" >> "$S/calls"\ncp "$S/shown" "$a"\n')
     fake = (w.bin / "ffmpeg").read_text()
     write_atomic(w.bin / "ffmpeg", fake.replace("\ncase ", '\ncase " $* " in *" -display_rotation:v:0 "*) exec "$(dirname "$0")/ffmpeg.real" "$@" ;; esac\ncase ', 1), 0o755)
-    press("f")
-    check("f films, which is seen", says("filming") and wait_for(lambda: any(n.endswith(".part.ts") and (w.film("part.ts") or 1) for n in w.films()), 20), w.films())
-    press("f")
-    check("...and f again ends that: an .mp4, turned as the picture was seen", says("film kept: ") and wait_for(lambda: bool(w.film("mp4")), 20)
+    press("m")
+    check("m films, which is seen", says("filming") and wait_for(lambda: any(n.endswith(".part.ts") and (w.film("part.ts") or 1) for n in w.films()), 20), w.films())
+    press("m")
+    check("...and m again ends that: an .mp4, turned as the picture was seen", says("film kept: ") and wait_for(lambda: bool(w.film("mp4")), 20)
           and "-display_rotation:v:0 -90 -i" in w.calls(), (w.films(), w.calls()))
     press("s")
     check("s asks in the window too", says("save this view as 1 to 9"), w.over())
     press("1", "d", "e", "s", "k", "2", "ENTER")
     check("...and takes the answer there", says("saved: key 1 recalls it") and w.presets() == ["1 desk2"], (w.presets(), w.over()))
     came = len(shown.read_text().splitlines())
-    press("f")
+    press("m")
     says("filming until")
     press("q")
     out, err = p.communicate(timeout=60)
@@ -3556,8 +3583,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         (w.folder / file).unlink()
     w.how("lens=1")
     p = w.start("live", "nimbie")
-    check("a camera that cannot be steered has only the keys of the picture", says("h: all keys") and (press("h"), says("take a picture"))[1]
-          and "turn the camera" not in w.over() and "the next setting" not in w.over(), w.over())
+    check("a camera that cannot be steered has only the keys of the picture", stands("rotate 0 Text off h: all keys") and (press("h"), says("take a picture"))[1]
+          and "turn the camera" not in w.over() and "zoom" not in w.over(), w.over())
     press("t")
     check("a picture the window does not give is said, not claimed", says("nimbie: the window gave no picture"), w.over())
     press("CLOSE_WIN")
@@ -3609,10 +3636,10 @@ def t_live_real_ffmpeg(w: World, check: Checks) -> None:
     w.program("mpv", f'exec {mpv} --vo=null "$@"\n')
     t = Terminal(w, "live")
     came = t.shows("h shows them all")
-    t.type("f")
-    came = came and t.shows("filming until f is pressed again")
+    t.type("m")
+    came = came and t.shows("filming until m is pressed again")
     time.sleep(2)
-    t.type("f")
+    t.type("m")
     kept = t.shows("film kept: ") and re.search(r"film kept: (\S+\.mp4)", t.seen())
     t.type("q")
     end = t.ended()

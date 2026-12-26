@@ -138,24 +138,25 @@ stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger an
 depends on how the camera stands and on `rotate`: turn it a little and see which way the view goes.
 
 **The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
-over the picture:
+over the picture. A line at its foot says how all is set now, the chosen one on blue, the key of each yellow:
 
 | key | what it does |
 |---|---|
 | cursor keys | turn the view that way while they are held; the config's edges say which angle that is |
 | `1` to `9` | turn it to that preset |
 | `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
-| `+` `-` | more or less of the setting that stands below the picture: zoom, to begin with |
-| `c` | the next setting: focus, exposure, gain, white balance, whatever this camera lets be changed |
-| `a` | the camera sets it by itself, or it stays as it is |
+| `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |
+| `+` `-` | more or less of it; what the camera set by itself is set by hand from then on |
+| `a` | the camera sets it by itself, or it is set by hand; the focus then stays where the camera had it: the first time that takes some seconds, as it is looked for |
 | `d` | its default, as the camera has it |
 | `r` | turn the picture by a quarter, portrait or landscape; it says what `rotate` keeps it so for `film` and `still` |
-| `f` | film what is shown, without sound, until `f` again: `<base>.mp4` |
+| `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
 | `t` | take a picture of what is shown: `<base>.jpg` |
-| `h` | show these keys, or take them away |
+| `T` | take away the text over the picture, or show it again; that a film is being made, a question and what a key answers are shown all the same |
+| `h` | show these keys, or take them away: only those this camera has a use for |
 | `q` | close the window; a film still running is ended and kept |
 
-A setting stays in the camera until it is changed again, for `film`, `still` and other programs too. While `f`
+A setting stays in the camera until it is changed again, for `film`, `still` and other programs too. While `m`
 films, the film can be looked at as `.part.ts`.
 
 **An angle may stop short, a speed goes on.** A camera that comes to rest elsewhere is corrected, up to
@@ -257,6 +258,15 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-26 22:50  #FROM:an OBSBOT Tiny 3, its autofocus switched off and on while it was filmed
+- Focus by hand is a value of its own: the camera reports the one last set, whatever its autofocus has found, and goes
+  to that when autofocus ends; one sent while autofocus is on is ignored. Where its autofocus is, it does not say. Back
+  on autofocus it is sharp again after 2 to 3 seconds.
+- ffmpeg's `blurdetect` tells how sharp it is: 4.1 where autofocus had it, over a desk, and by hand 12 at focus 0, 8.7
+  at 10, 5.1 at 20, 4.7 at 30, 7.1 at 40, 12.7 at 60, 19 at 90: less all the way to the sharp value, more behind it. So
+  that value is found by going downhill, in about 2 seconds. mpv gives it for the picture on the screen, as
+  `vf-metadata/<label>`.
 
 ### 2026-12-26 18:00  #FROM:mpv 0.42.0 and ffmpeg 9.1 on macOS, tried with a test picture and an OBSBOT Tiny 3
 - mpv sends each key pressed in its window to whoever holds the other end of `--input-ipc-client=fd://N`, once

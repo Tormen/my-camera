@@ -11,6 +11,7 @@ import socket
 import string
 import subprocess
 import time
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Final, TextIO, cast
 
@@ -24,6 +25,7 @@ PLAIN: Final = string.ascii_letters + string.digits + "+-=_.?"
 HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTRACT"}      # go on while they are held down
 CLOSES_IN: Final = 2.0          # seconds a window gets to close
 ANSWERS_IN: Final = 6.0         # ...and to do what it is told: a large picture takes a second or two to write
+MEASURED: Final = 720           # pixels a picture is wide while it is measured: a larger one takes too long
 HIGH: Final = 720               # what is written over the picture counts it as this many lines high
 
 
@@ -38,7 +40,7 @@ class Window:
         self.wide = HIGH                # as HIGH counts
         self.gone = False               # it answers no more: closed, or about to be
         self._asked = 0
-        self._answers: dict[int, str] = {}      # to what was asked, "success" or what went wrong
+        self._answers: dict[int, dict[str, object]] = {}    # to what was asked
 
     def __enter__(self) -> Window:
         argv = [self._mpv, "--no-config", "--no-terminal", "--msg-level=all=error", "--profile=low-latency", "--untimed", "--no-cache",
@@ -105,7 +107,7 @@ class Window:
                 if kind == "key" and name:
                     self._keys.append(NAMED.get(name[0], name[0]))
             elif "request_id" in said:
-                self._answers[cast(int, said["request_id"])] = cast(str, said["error"])
+                self._answers[cast(int, said["request_id"])] = said
             elif said.get("event") == "property-change" and (size := cast("dict[str, float] | None", said.get("data"))) and size["h"]:
                 self.wide = round(HIGH * size["w"] / size["h"])
 
@@ -114,8 +116,8 @@ class Window:
         with contextlib.suppress(TimeoutError, ConnectionError):
             self._mine.sendall(json.dumps({"command": named or command}).encode() + b"\n")
 
-    def _ask(self, *command: object) -> bool:
-        """One command to mpv, waited for: whether it did it."""
+    def _ask(self, *command: object) -> dict[str, object] | None:
+        """One command to mpv, waited for: its answer; None: it did not do it."""
         self._asked += 1
         self._answers.clear()
         with contextlib.suppress(TimeoutError, ConnectionError):
@@ -124,7 +126,8 @@ class Window:
         while self._asked not in self._answers and not self.gone and time.monotonic() < limit:
             select.select([self._mine], [], [], 0.1)
             self._hear()
-        return self._answers.get(self._asked) == "success"
+        answer = self._answers.get(self._asked, {})
+        return answer if answer.get("error") == "success" else None
 
     def write_over(self, ass: str) -> None:
         """ASS, in the subtitle format of that name, WIDE by HIGH, lies over the picture from now on."""
@@ -136,11 +139,25 @@ class Window:
 
     def keep_still(self, file: Path) -> bool:
         """The picture as it is seen now, without what is written over it, into FILE; whether it is there."""
-        return self._ask("screenshot-to-file", os.fspath(file), "video")
+        return self._ask("screenshot-to-file", os.fspath(file), "video") is not None
 
     def keep_film(self, file: Path | None) -> None:
         """All that comes from now on goes into FILE too, as it comes; None: no more of it."""
         self._ask("set_property", "stream-record", os.fspath(file) if file else "")
+
+    @contextlib.contextmanager
+    def measured(self) -> Generator[Callable[[], float]]:
+        """Within it the picture is measured, and coarser for that: gives how blurred it is at this moment, less when
+        it is sharper, infinite when that is not known."""
+        def blur() -> float:
+            answer = self._ask("get_property", "vf-metadata/blur") or {}
+            return float((cast("dict[str, str] | None", answer.get("data")) or {}).get("lavfi.blur", "inf"))
+        self._ask("set_property", "auto-window-resize", False)      # the window stays as large as it is
+        self._ask("vf", "add", f"@blur:lavfi=[scale={MEASURED}:-2,blurdetect]")
+        try:
+            yield blur
+        finally:
+            self._ask("vf", "remove", "@blur")
 
     def failure(self, camera: str) -> Err:
         """The error for a window that could not be shown."""

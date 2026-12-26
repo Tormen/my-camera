@@ -69,6 +69,11 @@ Steering	live keys	cursor keys, 1 to 9, s and a number, a label, q
 Keys	keys	a held key, letters, a question's answer
 drawn	live keys	the presets in the picture
 Window	live window keys	a key in the window, a picture, a film
+_hold_focus	live window keys	the picture stays as sharp when the focus is taken by hand
+measured	live window keys	how blurred the picture is
+CHOOSES	live window keys	each setting's own key
+lines_of	live window keys	how all is set, in a line
+Row	live window keys	how all is set, in a line
 Steering	live window keys	every key, pressed in the window
 settings	live window keys	each setting, by itself, by hand, its default
 set	live window keys	each setting, by itself, by hand, its default

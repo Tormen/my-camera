@@ -8,15 +8,16 @@ import os
 import re
 import select
 import termios
-import textwrap
 import time
 import tty
 from collections.abc import Callable, Mapping
+from dataclasses import replace
+from math import inf
 from pathlib import Path
 from types import TracebackType
 from typing import Final
 
-from live_view import View, turned
+from live_view import Row, View, turned
 from live_window import ESC, Window
 from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Range, Recording, Setting, check_aim,
                        check_label, pose_from, program, run_tool, save_view, turn)
@@ -24,8 +25,13 @@ from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
 UPRIGHT: Final[Mapping[Axis, str]] = {"pan": "right", "tilt": "top"}        # a camera whose config names no edge
+# The key that chooses a setting: a letter of its name, none that does something else here
+CHOOSES: Final[Mapping[str, str]] = {
+    "zoom": "z", "focus": "f", "exposure": "x", "gain": "g", "white balance": "b", "backlight": "k", "brightness": "i",
+    "contrast": "n", "saturation": "u", "hue": "e", "sharpness": "p", "flicker": "l"}
 MORE: Final = ("+", "=")        # = : the + of a keyboard that has it there, without Shift
 HELD: Final = (*OPPOSITE, *MORE, "-")       # the keys that are held down
+AS_SHARP: Final = 1.04      # times the blur it had: no eye sees the difference
 KEY: Final = re.compile(r"\x1b[\[O][0-?]*[ -/]*([@-~])|.", re.DOTALL)       # what one key sends
 
 
@@ -155,18 +161,34 @@ class Steering:
     def _show_settings(self) -> None:
         """What can be changed, as it stands now, and which of it + and - change."""
         self._settings = self._camera.control.settings() if self._camera.control else []
-        self._view.set(foot=f"{f'+ -  {self._settings[self._chosen]}     ' if self._settings else ''}h: all keys")
+        self._view.set(asked="", settings=[
+            *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now()) for setting in self._settings),
+            Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "h: all keys")])
+        if self._view.shown.keys:
+            self._view.set(keys=self._all_keys())
 
-    def _all_keys(self) -> list[tuple[str, str]]:
-        """Each key this camera has a use for, with what it does."""
+    def _now(self) -> Setting:
+        """The setting that + and - change."""
+        return self._settings[self._chosen]
+
+    def _rotate(self) -> int:
+        """By how much the camera's own picture is turned here, clockwise."""
+        return (int(self._camera.rotate or 0) + self._quarters * 90) % 360
+
+    def _all_keys(self) -> list[Row]:
+        """Each key this camera has a use for, with what it does; each setting it has, and how that stands."""
         turns = "pan" in self._ranges or "tilt" in self._ranges
-        some = ", ".join(setting.name for setting in self._settings)
-        return [*([("cursor keys", "turn the camera"), (f"1 to {self._last}", "recall a preset"), ("s", "save this view as a preset")] if turns else []),
-                *([("+  -", "more, less of what stands below"), ("c", "the next setting:")] if some else []),
-                *([("", line) for line in textwrap.wrap(some, 36)]),
-                *([("a", "by itself, or by hand"), ("d", "its default")] if some else []),
-                ("r", "turn the picture: portrait, landscape"), ("f", "film, without sound; again: end it"), ("t", "take a picture"),
-                ("h", "these keys"), ("q", "close")]
+        found = [Row("cursor keys", "turn the camera"), Row(f"1 to {self._last}", "recall a preset"), Row("s", "save this view as a preset")] if turns else []
+        if self._settings:
+            now = self._now()
+            found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now) for setting in self._settings]
+            found.append(Row("+  -", f"{now.name}: more, less"))
+            if now.auto is not None:
+                found.append(Row("a", f"{now.name}: {'by hand' if now.auto else 'auto'}"))
+            found.append(Row("d", f"{now.name}: its default"))
+        return [*found, Row("r", f"turn the picture: rotate {self._rotate()}"),
+                Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
+                Row("t", "take a picture"), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
 
     def next(self, ended: Callable[[], bool]) -> bool:
         """Waits a moment for a key and does what it is for; False: it is the one that closes the window. What
@@ -189,12 +211,17 @@ class Steering:
         """What KEY does to the picture, whatever camera it comes from."""
         if key in ("h", "?", ESC):
             self._view.set(keys=() if self._view.shown.keys or key == ESC else self._all_keys())
+        elif key == "T":
+            self._view.set(text=not self._view.shown.text)
+            OUT.say(f"  text over the picture: {'on' if self._view.shown.text else 'off, T shows it again'}")
+            if self._view.shown.keys:
+                self._view.set(keys=self._all_keys())
         elif key == "r":
             self._quarters = (self._quarters + 1) % 4
             self._window.turn(self._quarters)
             self._view.set(quarters=self._quarters)
-            rotate = (int(self._camera.rotate or 0) + self._quarters * 90) % 360
-            self._say(f"for film and still too: rotate = {rotate or ''}".rstrip() + " in the config" if self._quarters else "as the config has it")
+            self._show_settings()
+            self._say(f"for film and still too: rotate = {self._rotate() or ''}".rstrip() + " in the config" if self._quarters else "as the config has it")
         elif key == "t":
             file = self._rec.beside("jpg")
             if self._window.keep_still(file):
@@ -202,13 +229,15 @@ class Steering:
                 OUT.say(f"    {file}")
             else:
                 raise Err("092", f"{self._camera.name}: the window gave no picture", 1)
-        elif key == "f" and self._film:
+        elif key == "m" and self._film:
             self._end_film()
-        elif key == "f":
+            self._show_settings()
+        elif key == "m":
             self._film = self._rec.beside("part.ts")
             self._window.keep_film(self._film)
             self._view.set(filming=True)
-            self._say(f"filming until f is pressed again: {self._film}")
+            self._show_settings()
+            self._say(f"filming until m is pressed again: {self._film}")
 
     def _end_film(self) -> None:
         """Ends the film under way and makes the .mp4 of it, turned as the picture is shown now."""
@@ -241,28 +270,65 @@ class Steering:
                 control.correct(step)
         elif self._digit.fullmatch(key):
             self._recall(control, key)
-        elif key in (*MORE, "-", "a", "c", "d") and self._settings:
+        elif self._settings and (key in (*MORE, "-", "a", "d") or key in CHOOSES.values()):
             self._change(control, key)
 
     def _change(self, control: Control, key: str) -> None:
-        """What KEY does to the chosen setting, or chooses the next."""
-        now = self._settings[self._chosen]
-        if key == "c":
-            self._chosen = (self._chosen + 1) % len(self._settings)
+        """What KEY does to the chosen setting, or which one it chooses."""
+        now = self._now()
+        if key in CHOOSES.values():
+            its = [n for n, setting in enumerate(self._settings) if CHOOSES[setting.name] == key]
+            if not its:
+                self._say(f"this camera has no {next(name for name, its_key in CHOOSES.items() if its_key == key)} to set")
+                return
+            self._chosen = its[0]
         elif key == "d":
             control.set(now.name, now.usual if now.auto is None else True)
         elif key != "a":
+            if now.name == "focus" and now.auto:
+                now = replace(now, value=self._hold_focus(control, now))
             control.set(now.name, now.next(key != "-"))
         elif now.auto is None:
             self._say(f"{now.name} is set by hand only")
+        elif now.name == "focus" and now.auto:
+            self._hold_focus(control, now)
         else:
             control.set(now.name, not now.auto)
         self._show_settings()
 
+    def _hold_focus(self, control: Control, now: Setting) -> float:
+        """Takes the focus by hand where the camera has it, and gives that value. The camera does not say it, and goes to the
+        value it last had by hand: when the picture is not as sharp there, the one where it is is looked for."""
+        def look(value: float) -> float:
+            """How blurred it is at VALUE, once the lens has come to rest there."""
+            control.set("focus", value)
+            self._view.sleep(0.3)
+            was, its, looks = inf, blur(), 1
+            while abs(its - was) > 0.02 * its and looks < 9:
+                self._view.sleep(0.1)
+                was, its, looks = its, blur(), looks + 1
+            return its
+        self._say("focus by hand: looking for the value the camera had it at")
+        with self._window.measured() as blur:
+            limit = time.monotonic() + 1
+            while (sharp := blur()) == inf and time.monotonic() < limit:
+                self._view.sleep(0.1)
+            best, least, step = round(now.value), look(now.value), round(now.high - now.low) // 4
+            while step and sharp * AS_SHARP < least < inf:         # downhill, by ever smaller steps
+                for value in (best - step, best + step):
+                    if now.low <= value <= now.high and (its := look(value)) < least:
+                        best, least = value, its
+                        break
+                else:
+                    step //= 2
+            control.set("focus", best)
+        self._say(f"focus {best} by hand, as sharp as it was" if least <= sharp * AS_SHARP < inf else "focus by hand: + and - until it is sharp")
+        return best
+
     def _ask(self, ended: Callable[[], bool]) -> tuple[int, str] | None:
         """The number and the label to save the view as; None: it is not to be saved."""
         def show(text: str) -> None:
-            self._view.set(foot=text)
+            self._view.set(asked=text)
         number = self._keys.answer(f"save this view as 1 to {self._last} (Esc: do not save): ", self._digit, ended, show, one_key=True)
         there = self._camera.presets.get(number) if number else None
         label = self._keys.answer(f"its label{f', in place of {there}' if there else ''}: letters, digits, _ . - "

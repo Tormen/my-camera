@@ -16,11 +16,15 @@ GREEN: Final[Colour] = "3CDC28"
 YELLOW: Final[Colour] = "00D2FF"
 RED: Final[Colour] = "2828FF"
 WHITE: Final[Colour] = "FFFFFF"
+MARKED: Final[Colour] = "A05014"     # behind what is chosen
 
 CLOSE: Final = 10                   # degrees from an end: yellow
 EDGES: Final = ("top", "right", "bottom", "left")      # clockwise: a quarter turn moves each to the next
 STRIP: Final = 6                    # lines an edge's strip is wide
 LINE: Final = 26                    # from one line of text to the next
+SMALL: Final = 18                   # the letters of the line that says how all is set, and
+WIDTH: Final = 6.5                  # about how wide one of them is
+GAP: Final = "    "                 # between two settings there
 
 
 def turned(edge: str, quarters: int) -> str:
@@ -40,14 +44,44 @@ def ends(axis: Axis, value: float, can: Range) -> list[tuple[str, str, str, Colo
 
 def text(x: float, y: float, corner: int, lines: Sequence[str], colour: Colour = WHITE) -> str:
     """LINES at X, Y, which is the CORNER of them that a number pad has there (7: the upper left)."""
-    lines = [line.replace("\\", "/").replace("{", "(").replace("}", ")") for line in lines]      # no commands to ASS
-    return f"{{\\an{corner}\\pos({x:g},{y:g})\\fs22\\bord3\\shad0\\3c&H000000&\\c&H{colour}&}}" + "\\N".join(lines)
+    return f"{{\\an{corner}\\pos({x:g},{y:g})\\fs22\\bord3\\shad0\\3c&H000000&\\c&H{colour}&}}" + "\\N".join(plain(line) for line in lines)
 
 
 def box(x: float, y: float, width: float, height: float, colour: Colour, clear: str = "00") -> str:
     """A filled box; CLEAR: how much of the picture shines through, 00 to FF."""
     return (f"{{\\an7\\pos({x:g},{y:g})\\bord0\\shad0\\1a&H{clear}&\\c&H{colour}&\\p1}}"
             f"m 0 0 l {width:g} 0 {width:g} {height:g} 0 {height:g}{{\\p0}}")
+
+
+def plain(words: str) -> str:
+    """WORDS without what ASS would take for a command."""
+    return words.replace("\\", "/").replace("{", "(").replace("}", ")")
+
+
+@dataclass(frozen=True)
+class Row:
+    """A key and what it is for; for a setting its name, and how it stands now."""
+    key: str
+    does: str
+    now: str = ""
+    chosen: bool = False        # the one that + and - change
+
+    def written(self) -> str:
+        """It in a line, in ASS: the key yellow within the name, the chosen one on a background of its own."""
+        before, key, after = plain(self.does).partition(self.key)
+        name = f"{before}{{\\c&H{YELLOW}&}}{key}{{\\c&H{WHITE}&}}{after} {plain(self.now)}"
+        # ASS has no background for a part of a line: an outline this wide closes to one
+        return f"{{\\3c&H{MARKED}&\\bord7}}{name}{{\\3c&H000000&\\bord2}}" if self.chosen else name
+
+
+def lines_of(rows: Sequence[Row], wide: int) -> list[str]:
+    """ROWS beside each other, in as many lines as a picture WIDE needs."""
+    lines: list[list[Row]] = [[]]
+    for row in rows:
+        if lines[-1] and sum(len(f"{r.does} {r.now}{GAP}") for r in (*lines[-1], row)) * WIDTH > wide:
+            lines.append([])
+        lines[-1].append(row)
+    return [GAP.join(row.written() for row in line) for line in lines]
 
 
 @dataclass(frozen=True)
@@ -57,30 +91,45 @@ class Shown:
     ranges: Mapping[Axis, Range] | None = None      # None: its angles are not wanted
     quarters: int = 0                       # the picture is shown turned by
     presets: Sequence[str] = ()             # which key recalls which view
-    foot: str = ""                          # what + and - change, or a question
+    settings: Sequence[Row] = ()            # how all that a key changes stands now
+    asked: str = ""                         # a question, in place of them
     said: str = ""                          # what the last key did
-    keys: Sequence[tuple[str, str]] = ()    # each with what it does, while they are asked for
+    keys: Sequence[Row] = ()                # every key, while they are asked for
     filming: bool = False
+    text: bool = True                       # False: none of what stands there all the time, but that it films
 
 
 def drawn(shown: Shown, wide: int) -> str:
     """SHOWN for a picture WIDE by HIGH, in ASS."""
     found: list[str] = []
+    if not shown.text:
+        shown = replace(shown, ranges=None, settings=(), presets=())
     if shown.ranges is not None:
         found += angles(shown.pose, shown.ranges, shown.quarters, wide)
     if shown.filming:
         found.append(text(wide - 14, 14, 9, ["filming"], RED))
     bottom = HIGH - 14
-    found.append(text(wide / 2, bottom, 2, [line for line in (shown.said, shown.foot) if line]))
-    if shown.presets:
-        found.append(text(14, bottom - 3 * LINE, 1, shown.presets))
+    if shown.asked:
+        found.append(text(wide / 2, bottom, 2, [shown.asked]))
+        bottom -= LINE
+    elif not shown.keys:                                    # they say it too
+        lines = lines_of(shown.settings, wide)
+        bottom -= len(lines) * (SMALL + 4)
+        found += [f"{{\\an2\\pos({wide / 2:g},{bottom + n * (SMALL + 4):g})\\fs{SMALL}\\bord2\\shad0\\3c&H000000&\\c&H{WHITE}&}}{line}"
+                  for n, line in enumerate(lines, 1)]
+    if shown.said:
+        found.append(text(wide / 2, bottom, 2, [shown.said]))
+    if shown.presets and not shown.keys:
+        found.append(text(14, bottom - 2 * LINE, 1, shown.presets))
     if shown.keys:
-        high, top = LINE * len(shown.keys), (HIGH - LINE * len(shown.keys)) / 2
+        high, top = LINE * len(shown.keys), (HIGH - LINE * len(shown.keys)) / 2 - 8
         width = min(wide, 520)
         left = (wide - width) / 2
-        found.append(box(left, top - 14, width, high + 28, "000000", "30"))
-        for n, (key, does) in enumerate(shown.keys):        # line by line: an empty one is not as high in ASS
-            found += [text(left + 150, top + n * LINE, 9, [key], YELLOW), text(left + 166, top + n * LINE, 7, [does])]
+        found.append(box(left, top - 10, width, high + 20, "000000", "30"))
+        for n, row in enumerate(shown.keys):
+            if row.chosen:
+                found.append(box(left, top + n * LINE - 1, width, LINE, MARKED, "30"))
+            found += [text(left + 120, top + n * LINE, 9, [row.key], YELLOW), text(left + 136, top + n * LINE, 7, [f"{row.does} {row.now}".rstrip()])]
     return "\n".join(found)
 
 
@@ -98,7 +147,7 @@ def angles(pose: Pose | None, ranges: Mapping[Axis, Range], quarters: int, wide:
                 middle += 1
                 continue
             x, y, corner, strip = {
-                "top": (wide / 2, STRIP + 4, 8, (0, 0, wide, STRIP)), "bottom": (wide * 0.75, HIGH - STRIP - 3 * LINE, 2, (0, HIGH - STRIP, wide, STRIP)),
+                "top": (wide / 2, STRIP + 4, 8, (0, 0, wide, STRIP)), "bottom": (wide * 0.75, HIGH - 7 * LINE, 2, (0, HIGH - STRIP, wide, STRIP)),
                 "left": (STRIP + 6, HIGH / 2, 4, (0, 0, STRIP, HIGH)), "right": (wide - STRIP - 6, HIGH / 2, 6, (wide - STRIP, 0, STRIP, HIGH))}[edge]
             found += [box(*strip, colour), text(x, y, corner, [end, far], colour)]
     return found
