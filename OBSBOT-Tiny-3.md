@@ -17,7 +17,7 @@ and turns it with `control = uvc` ([README](README.md), "The config").
 - **With *Auto Sleep* on, name a preset with every still, film and live picture:** it turns the camera back
   before anything is taken.
 - **OBSBOT Center steers it past its range, here to tilt -93, and cannot store that as a preset;** my-camera
-  can: `my-camera save hopper`, or `s` and a number in `my-camera -V live`.
+  can: `my-camera save hopper`, or `s` and a number in `my-camera live`.
 - **Its own presets and my-camera's are two lists.** OBSBOT Center sets the camera's; neither the USB video
   class nor OBSBOT Center's OSC has a request that sets one, only its maker's SDK. So my-camera keeps
   its own, which OBSBOT Center does not show.
@@ -35,6 +35,12 @@ and turns it with `control = uvc` ([README](README.md), "The config").
 - **On its side it gives a portrait picture**, upright with `rotate = 90`. Software cannot make a landscape
   picture of it: the same picture would only lie on its side. For landscape the camera itself is
   turned a quarter on its mount. Choose by what is filmed: the long side goes along the long side.
+- **Its picture is set with the keys of `my-camera live`:** `+` and `-`, `c` for the next setting. Over USB it lets
+  these be changed, its default in brackets: zoom 0 to 100 (0), focus 0 to 100 (automatic), exposure 1 to 2500
+  (automatic; by hand 330), gain 1 to 128 (1), white balance 2000 to 10000 K in steps of 100 (automatic; by hand
+  5000), backlight 0 to 18 (9), brightness, contrast, saturation, hue and sharpness 0 to 100 (50), flicker off,
+  50 Hz, 60 Hz or by itself (by itself). Read from the camera on 2026-12-26. Tracking, gestures, voice, its sound
+  and its sleep are not among them: they are OBSBOT Center's.
 - **What is missing at the edge** comes in by 4:3 first, by turning second, by moving the camera away last. A
   step of the pan moves the picture about 1.3 times as far as one of the tilt.
 - **Light:** its exposure goes by the whole picture. A white machine before a dark room comes out burnt

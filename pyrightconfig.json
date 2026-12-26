@@ -1,5 +1,5 @@
 {
-  "include": ["my_camera.py", "live_angles.py", "live_keys.py", "picture_macos.py", "control_uvc.py",
+  "include": ["my_camera.py", "live_window.py", "live_view.py", "live_keys.py", "picture_macos.py", "control_uvc.py",
               "picture_rtsp.py", "control_instar.py"],
   "typeCheckingMode": "strict",
   "pythonVersion": "3.9"

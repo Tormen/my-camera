@@ -13,8 +13,8 @@ that take the standard requests of the USB video class (UVC).
 It takes the stream of a network camera (RTSP), too, and turns INSTAR's 2K+ series (IN-8415). That part is
 built from INSTAR's documentation and tested against stand-ins only: **not tried on a real one yet**.
 
-It needs `ffmpeg` (`ffplay`, which shows the live picture, comes with it), and `libusb` to turn a camera:
-`brew install ffmpeg libusb`. The one Python package it uses, pyusb, it installs into an environment of
+It needs `ffmpeg`, `mpv` to show the live picture, and `libusb` to turn a camera:
+`brew install ffmpeg mpv libusb`. The one Python package it uses, pyusb, it installs into an environment of
 its own (`~/.python.venv/my-camera`) on first use.
 It installs its own zsh completion, too: camera and preset names on Tab.
 
@@ -31,10 +31,10 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             a film with sound: <base>.mp4 -- N seconds, or as long as
                             <command> runs on this terminal; one of the two is needed
   live [<camera>] [<preset>]
-                            its picture in a window, until that is closed (q); nothing is kept
-                            -V: with its angles, and at each edge how far that is from its range;
-                            on this terminal the cursor keys turn it, 1 to 9 recall a preset,
-                            s and 1 to 9 save the view as one, asking for a label, q closes it
+                            its picture in a window, until that is closed (q). Keys, pressed in the
+                            window or on this terminal, turn the camera, zoom, change its settings,
+                            turn the picture, save presets, film and take pictures: h shows them all.
+                            -V: with its angles, and at each edge how far that is from its range
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
@@ -129,7 +129,7 @@ Who keeps them depends on the camera:
 
 **An aim may not last.** Some cameras turn when they fall asleep or when their picture opens. Name
 a preset with the still, film or live picture to be sure of what it shows. my-camera turns a camera only
-for `aim`, for a preset so named and by the keys of `-V live`.
+for `aim`, for a preset so named and by the keys of `live`.
 
 **Placing a camera, and steering it by hand.** `my-camera -V live` writes the angles into the picture.
 With `pan` and `tilt` in the config every edge has a strip: green, yellow for the last 10 degrees, red
@@ -137,14 +137,26 @@ once the camera is past that end, and beside it how many degrees are left. That 
 stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger angle looks to. That edge
 depends on how the camera stands and on `rotate`: turn it a little and see which way the view goes.
 
-The terminal it was started from takes the keys, the window need not be in front:
+**The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
+over the picture:
 
 | key | what it does |
 |---|---|
 | cursor keys | turn the view that way while they are held; the config's edges say which angle that is |
 | `1` to `9` | turn it to that preset |
 | `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
-| `q` | close the window |
+| `+` `-` | more or less of the setting that stands below the picture: zoom, to begin with |
+| `c` | the next setting: focus, exposure, gain, white balance, whatever this camera lets be changed |
+| `a` | the camera sets it by itself, or it stays as it is |
+| `d` | its default, as the camera has it |
+| `r` | turn the picture by a quarter, portrait or landscape; it says what `rotate` keeps it so for `film` and `still` |
+| `f` | film what is shown, without sound, until `f` again: `<base>.mp4` |
+| `t` | take a picture of what is shown: `<base>.jpg` |
+| `h` | show these keys, or take them away |
+| `q` | close the window; a film still running is ended and kept |
+
+A setting stays in the camera until it is changed again, for `film`, `still` and other programs too. While `f`
+films, the film can be looked at as `.part.ts`.
 
 **An angle may stop short, a speed goes on.** A camera that comes to rest elsewhere is corrected, up to
 5 times: by short pushes at a slow speed where it can, else by sending the angle again. One that is
@@ -216,15 +228,13 @@ $ my-camera film hopper -- my-nimbie load
 $ my-camera live hopper
   desk: pan 30 tilt -10 zoom 0 focus auto (preset 1 hopper) [read back: 30, -10, 0, auto; 0.0 s]
   desk: live, until its window is closed (q)
-
-$ my-camera -V live
-  desk: live, until its window is closed (q)
-  in this terminal: cursor keys turn it, 1 to 9 recall a preset, s then 1 to 9 saves one, q closes
-  presets: 1 hopper, 2
+  keys, in its window or on this terminal: h shows them all, q closes it
+  presets: key 1: hopper, key 2: a view without a label
   save this view as 1 to 9 (Esc: do not save): 3
   its label: letters, digits, _ . - (Return: none, Esc: do not save): tray
   desk: preset 3 tray = pan 12 tilt -40 zoom 0 focus auto
-  presets: 1 hopper, 2, 3 tray
+  presets: key 1: hopper, key 2: a view without a label, key 3: tray
+  saved: key 3 recalls it
 ```
 
 `ffmpeg [255]` is how ffmpeg ends when it is told to: the file is whole.
@@ -247,6 +257,17 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-26 18:00  #FROM:mpv 0.42.0 and ffmpeg 9.1 on macOS, tried with a test picture and an OBSBOT Tiny 3
+- mpv sends each key pressed in its window to whoever holds the other end of `--input-ipc-client=fd://N`, once
+  `keybind <key> "script-message key <key>"` was sent there. On the same socket it draws a text over the picture
+  (`osd-overlay`, in ASS), turns it (`video-rotate`), writes what comes into a file (`stream-record`, from the next
+  whole picture on) and takes a picture of it (`screenshot-to-file`), which answers once the file is there.
+- It opens a file twice to see what it is. A named pipe does not survive that: it is handed over as its standard input.
+- ffmpeg stands still at its first picture when it writes large pieces into a named pipe that mpv reads; with
+  `-blocksize 4096` it does not. Why is not known.
+- mpv does not end when that socket is closed. An empty line of ASS is not as high as one with letters.
+- `-display_rotation` before `-i`, with `-c copy`, turns a film without encoding it: -90 is a quarter clockwise.
 
 What outside sources taught, newest first, each with its source and when it was read.
 The OBSBOT Tiny 3 has a guide of its own, its manual and all that was measured on it:

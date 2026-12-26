@@ -62,10 +62,10 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             a film with sound: <base>.mp4 -- N seconds, or as long as
                             <command> runs on this terminal; one of the two is needed
   live [<camera>] [<preset>]
-                            its picture in a window, until that is closed (q); nothing is kept
-                            -V: with its angles, and at each edge how far that is from its range;
-                            on this terminal the cursor keys turn it, 1 to 9 recall a preset,
-                            s and 1 to 9 save the view as one, asking for a label, q closes it
+                            its picture in a window, until that is closed (q). Keys, pressed in the
+                            window or on this terminal, turn the camera, zoom, change its settings,
+                            turn the picture, save presets, film and take pictures: h shows them all.
+                            -V: with its angles, and at each edge how far that is from its range
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
@@ -160,6 +160,34 @@ class Pose:
 
 
 @dataclass(frozen=True)
+class Setting:
+    """Something of the picture a camera lets be changed, as it stands now."""
+    name: str
+    value: float
+    low: float
+    high: float
+    step: float             # it takes no smaller change
+    usual: float            # what the camera calls its default
+    auto: bool | None       # whether the camera sets it itself; None: it never does
+    words: tuple[str, ...] = ()     # what each of its values means, from 0 on
+
+    def next(self, up: bool) -> float:
+        """Its value one press higher, or lower: a 50th of what it takes; a quarter where that spans hundreds, as light does."""
+        if self.words:
+            by = self.step
+        elif self.low > 0 and self.high / self.low >= 100:
+            by = max(self.step, round(self.value / 4))
+        else:
+            by = max(self.step, round((self.high - self.low) / 50 / self.step) * self.step)
+        return min(self.high, max(self.low, self.value + (by if up else -by)))
+
+    def __str__(self) -> str:
+        now = self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
+        return (f"{self.name} {'automatic' if self.auto else now}"
+                + ("" if self.words or self.auto else f" ({number(self.low)} to {number(self.high)})"))
+
+
+@dataclass(frozen=True)
 class FilmJob:
     """How ffmpeg gets a camera's picture."""
     input_args: tuple[str, ...]         # ffmpeg's arguments up to and including -i
@@ -198,6 +226,12 @@ class Control(Protocol):
     def correct(self, to: Pose) -> None:
         """Brings it nearer to TO once it stands still elsewhere, in the best way this camera has: `move`
         again, when there is no other. It may take a few calls."""
+        ...
+    def settings(self) -> list[Setting]:
+        """What else of its picture can be changed, zoom and focus among it, as it stands now."""
+        ...
+    def set(self, name: str, value: float | bool) -> None:
+        """The setting NAME to VALUE; True: the camera sets it itself from now on, False: it stays where it is."""
         ...
     def others(self) -> str:
         """Who else may turn this camera, for the reader of a warning."""
@@ -308,7 +342,7 @@ def program(name: str) -> str:
     found = shutil.which(name)
     if found is None:
         raise Err("001", f"{name} is not on the PATH", 1, f"PATH: {os.environ.get('PATH', '')}",
-                  "ffmpeg and ffplay: brew install ffmpeg; open and codesign are macOS's own, in /usr/bin")
+                  "ffmpeg: brew install ffmpeg; mpv: brew install mpv; open and codesign are macOS's own, in /usr/bin")
     return found
 
 
@@ -977,12 +1011,12 @@ FILM: Final = ("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"
                # so nothing could be seen of a film while it ran, nor after a power cut
                "-movflags", "+hybrid_fragmented", "-frag_duration", "1000000", "-flush_packets", "1")
 # passthrough: ffmpeg takes a Mac's camera for one of 1000000 pictures a second and else stands at the first
+# blocksize: into a pipe that is read as it fills, macOS lets a larger piece wait for ever
 LIVE: Final = ("-an", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-               "-crf", "20", "-pix_fmt", "yuv420p", "-g", "30", "-f", "mpegts")
+               "-crf", "20", "-pix_fmt", "yuv420p", "-g", "30", "-blocksize", "4096", "-f", "mpegts")
 Kind = Literal["still", "film", "live"]
 KINDS: Final[Mapping[Kind, tuple[str, tuple[str, ...]]]] = {      # the file's extension, how it is encoded
     "still": ("jpg", STILL), "film": ("mp4", FILM), "live": ("ts", LIVE)}
-LIVE_HEIGHT: Final = 900        # of the window, as it opens: a portrait picture's own 1920 fit no screen
 SETTLED: Final = 2.0            # seconds of picture until exposure and focus are right; a film's tail
 FIRST_PICTURE_LIMIT: Final = 120.0      # someone may have to find the dialog on this Mac's screen
 SLOW_PICTURE: Final = 6         # seconds until a wait is explained: waking takes the Tiny 3 about 4
@@ -1099,6 +1133,15 @@ class Recording:
     def part(self) -> Path:
         """The picture under way."""
         return self.file(f"part.{self._ext}")
+
+    def beside(self, ext: str) -> Path:
+        """Where something kept of the live picture goes: named as a film that begins now."""
+        day, name = self._base.parent, datetime.datetime.now().strftime("%H%M%S-") + self._camera.name
+        for n in itertools.count(1):
+            base = name + (f"-{n}" if n > 1 else "")
+            if not any(day.glob(f"{base}.*")):
+                return day / f"{base}.{ext}"
+        raise AssertionError("count() ends")
 
     def __enter__(self) -> Recording:
         self._base = self._claim(self._films)
@@ -1372,70 +1415,44 @@ def record(take: Take, site: Site, films: Path | None) -> int:
     return rc
 
 
-CLOSES_IN: Final = 2.0          # seconds a window gets to close; one was seen that stayed until it was killed
-
-
 def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None) -> int:
-    """Shows CAMERA's picture in a window of ffplay's until that is closed, turning it to PRESET's pose first.
-    -V: with its angles, and on a terminal with keys that turn it."""
-    from live_angles import Angles
+    """Shows CAMERA's picture in a window until that is closed, turning it to PRESET's pose first. Keys pressed in the
+    window, and on a terminal there too, steer the camera and keep pictures. -V: with its angles."""
     from live_keys import Steering, terminal
-    name, ffplay = camera.name, program("ffplay")
+    from live_view import View
+    from live_window import Window
+    name = camera.name
+    program("mpv")                                      # before the camera is opened
     ready = opening(camera, site, config.films, "live")
     turning = check_aim(camera, to, preset) if to else None
-    ranges: dict[Axis, Range] = {}
-    if OUT.verbose:
-        ranges = camera.shown_ranges()
-    with ready as rec, tempfile.TemporaryFile("w+", errors="replace") as said, tempfile.TemporaryDirectory() as folder:
-        angles = Angles(camera, ranges, Path(folder)) if "pan" in ranges or "tilt" in ranges else None
-        fd = terminal()
-        steering = Steering(fd, config, camera, ranges, angles) if angles and fd is not None else None
-        argv = [ffplay, "-hide_banner", "-loglevel", "error", "-nostats", "-fflags", "nobuffer", "-flags", "low_delay",
-                "-probesize", "200000", "-analyzeduration", "500000", "-sync", "ext", "-framedrop", "-an",
-                *(("-vf", angles.filter()) if angles else ()), *(("-alwaysontop",) if steering else ()), "-y", f"{LIVE_HEIGHT}",
-                "-window_title", f"{name} -- {'its keys work in the terminal' if steering else 'q closes it'}",
-                "-f", "mpegts", "-i", os.fspath(rec.part())]
-        OUT.command(argv, "the window; it reads the picture from a pipe, nothing is kept")
-        # the window comes up without taking the keyboard from the terminal: SDL, which draws it, reads this
-        shown = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=said,
-                                 env={**os.environ, **({"SDL_MAC_BACKGROUND_APP": "1"} if steering else {})})
+    ranges = camera.shown_ranges()
+    angles = ranges if OUT.verbose and ("pan" in ranges or "tilt" in ranges) else None
+    with ready as rec, tempfile.TemporaryFile("w+", errors="replace") as said, Window(f"{name} -- h: its keys", rec.part(), said) as window:
+        view = View(camera, window, angles)
 
         def closed() -> bool:
-            """Whether the window was closed; one that ffplay could not show is an error. The angles it shows
-            are brought up to date here, as this is asked all the time."""
-            if angles:
-                angles.update()
-            if rc := shown.poll():
-                said.seek(0)
-                raise Err("075", f"{name}: ffplay cannot show the picture [{rc}]", 1, *said.read().splitlines()[:3])
-            return rc == 0
-        try:
-            rec.wait_first_picture(closed)
-            if to and turning:
-                turn(camera, turning, to, preset, "its window was closed again", clock=angles or time)
-            OUT.say(f"  {name}: live, until its window is closed (q)")
-            with steering or contextlib.nullcontext():
-                while True:
-                    OUT.phase = f"while {name} was shown live: nothing is kept"
-                    if ended := rec.ended_at() is not None:     # by a closed window too, gone perhaps a moment later
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            shown.wait(CLOSES_IN)
-                    if closed():
-                        return 0
-                    if ended:
-                        rc, why = rec.why_ended()
-                        raise Err("076", f"{name}: the live picture ended (ffmpeg [{rc}])", 1, why)
-                    if not steering:
-                        time.sleep(0.1)
-                    elif not steering.next(closed):
-                        return 0
-        finally:
-            shown.terminate()
-            try:
-                shown.wait(CLOSES_IN)
-            except subprocess.TimeoutExpired:
-                shown.kill()
-                shown.wait()
+            """Whether the window was closed; one that could not be shown is an error. What lies over the
+            picture is brought up to date here, as this is asked all the time."""
+            view.update()
+            if window.closed():
+                raise window.failure(name)
+            return window.closed() == 0
+        rec.wait_first_picture(closed)
+        if to and turning:
+            turn(camera, turning, to, preset, "its window was closed again", clock=view)
+        OUT.say(f"  {name}: live, until its window is closed (q)")
+        with Steering(terminal(), config, camera, ranges, view, window, rec) as steering:
+            while True:
+                OUT.phase = f"while {name} was shown live"
+                if ended := rec.ended_at() is not None:         # by a closed window too, gone perhaps a moment later
+                    window.wait()
+                if closed():
+                    return 0
+                if ended:
+                    rc, why = rec.why_ended()
+                    raise Err("076", f"{name}: the live picture ended (ffmpeg [{rc}])", 1, why)
+                if not steering.next(closed):
+                    return 0
 
 
 # =========================================================================
@@ -1902,11 +1919,20 @@ TINY3: Final = bytes.fromhex("""
 TINY3_SAYS: Final[Mapping[int, Mapping[int, str]]] = {
     0x0D: {0x81: "e0a5010000000000", 0x82: "e0dbf8ff600efbff", 0x83: "20240700a0f10400", 0x86: "03"},     # pantilt
     0x0E: {0x81: "0b000b00", 0x82: "00010001", 0x83: "00500078", 0x86: "03"},     # pantilt by speed
-    0x0B: {0x81: "0000", 0x82: "0000", 0x83: "6400", 0x86: "03"},     # zoom
-    0x06: {0x81: "6400", 0x82: "0000", 0x83: "6400", 0x86: "03"},     # focus
-    0x08: {0x81: "01", 0x82: "00", 0x83: "00", 0x86: "03"},     # focus auto
+    0x0B: {0x81: "0000", 0x82: "0000", 0x83: "6400", 0x84: "0100", 0x86: "03", 0x87: "0000"},     # zoom
+    0x06: {0x81: "6400", 0x82: "0000", 0x83: "6400", 0x84: "0100", 0x86: "03", 0x87: "0000"},     # focus
+    0x08: {0x81: "01", 0x82: "00", 0x83: "00", 0x84: "00", 0x86: "03", 0x87: "01"},     # focus auto
     0x0F: {0x81: "5a00", 0x82: "4cff", 0x83: "b400", 0x86: "01"},     # roll
+    0x02: {0x81: "02", 0x82: "00", 0x83: "00", 0x84: "0b", 0x86: "03", 0x87: "02"},     # exposure auto
+    0x04: {0x81: "4a010000", 0x82: "01000000", 0x83: "c4090000", 0x84: "01000000", 0x86: "03", 0x87: "4a010000"},     # exposure
 }
+# ...and its processing unit, 2026-12-26: now, least, most, step, default
+TINY3_PICTURE_SAYS: Final[Mapping[int, Mapping[int, str]]] = {selector: {0x81: now, 0x82: low, 0x83: high, 0x84: step, 0x86: "03", 0x87: usual}
+                                                      for selector, now, low, high, step, usual in (
+    (0x01, "0900", "0000", "1200", "0100", "0900"), (0x02, "3200", "0000", "6400", "0100", "3200"), (0x03, "3200", "0000", "6400", "0100", "3200"),
+    (0x04, "1300", "0100", "8000", "0100", "0100"), (0x05, "00", "00", "03", "01", "03"), (0x06, "3200", "0000", "6400", "0100", "3200"),
+    (0x07, "3200", "0000", "6400", "0100", "3200"), (0x08, "3200", "0000", "6400", "0100", "3200"),
+    (0x0A, "8c0a", "d007", "1027", "6400", "8813"), (0x0B, "01", "00", "00", "00", "01"))}
 # Constructed, not recorded: a video camera whose camera terminal lists no control, as the Logitech
 # 046D:0991 was seen to have none
 NO_CONTROLS: Final = bytes.fromhex("""
@@ -1969,6 +1995,12 @@ class StandInUsb:
         config = NO_CONTROLS if state.get("no_controls") else TINY3
         if (bmRequestType, bRequest, wValue) == (0x80, 0x06, 0x0200):
             answer = config[:len(data)]
+        elif wIndex == 0x0300:                      # processing unit 3
+            key = f"picture {wValue >> 8}"
+            if bmRequestType == 0x21:
+                state[key] = int.from_bytes(data, "little")
+            now = bytes.fromhex(TINY3_PICTURE_SAYS[wValue >> 8][0x81 if bRequest == 0x01 else bRequest])
+            answer = int(state[key]).to_bytes(len(now), "little") if key in state and bRequest in (0x01, 0x81) else now
         elif wIndex != 0x0100:                      # camera terminal 1 of interface 0
             raise OSError("[Errno 32] Pipe error")
         elif bmRequestType == 0x21:
@@ -2095,21 +2127,53 @@ while :; do
 	sleep 0.1
 done
 """
-# ffplay: a picture a line, kept in `shown`. Its window is closed once `close` is there. In the file `how`:
-# blind, it cannot open one; stuck, no TERM ends it. After the last picture it stays, as ffplay does
-FAKE_FFPLAY: Final = r"""
-for a; do :; done
-blind= stuck=
+# mpv: a picture a line, kept in `shown`; what lies over them in `over`; all it is told in `told_mpv`. Its window is closed
+# once `close` is there, and a line in `press` is a key pressed in it. In the file `how`: blind, it cannot open one;
+# stuck, no TERM ends it; lens, it takes no picture
+FAKE_MPV: Final = r"""
+blind= stuck= lens=
 . "$S/how"
 if [ "$blind" ]; then
-	echo "Could not initialize SDL - The video driver did not add any displays" >&2
+	echo "Failed initializing any suitable GPU context!" >&2
 	exit 1
 fi
-if [ "$stuck" ]; then trap '' INT TERM; else trap 'exit 123' INT TERM; fi
-exec 3< "$a"
-while [ ! -e "$S/close" ]; do
-	if read -r line <&3; then echo "$line" >> "$S/shown"; else sleep 0.1; fi
-done
+if [ "$stuck" ]; then trap '' INT TERM; fi
+exec "$PYTHON" -I -S -c '
+import json, os, re, select, socket, sys
+S, lens, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+its = socket.socket(fileno=int(next(re.search("fd://([0-9]+)", a)[1] for a in argv if a.startswith("--input-ipc-client"))))
+rest = [b"", b""]
+bound = {}
+def say(**what):
+    its.sendall(json.dumps(what).encode() + b"\n")
+def put(name, text):
+    with open(f"{S}/{name}.new", "w") as file: file.write(text)
+    os.replace(f"{S}/{name}.new", f"{S}/{name}")
+def do(told):
+    c = told["command"]
+    with open(f"{S}/told_mpv", "a") as file: file.write(json.dumps(c) + chr(10))
+    if isinstance(c, dict): put("over", c["data"])
+    elif c[0] == "keybind": bound[c[1]] = c[2]
+    elif c[0] == "observe_property": say(event="property-change", id=c[1], name=c[2], data={"w": 1080, "h": 1440})
+    elif c[0] == "screenshot-to-file" and not lens: open(c[1], "w").write("a picture")
+    elif c[:2] == ["set_property", "stream-record"] and c[2]: open(c[2], "w").write("a film")
+    say(request_id=told.get("request_id", 0), error="error running command" if lens and "screenshot-to-file" in c else "success")
+while not os.path.exists(f"{S}/close"):
+    for i, fd in enumerate((0, its.fileno())):
+        if select.select([fd], [], [], 0.02)[0]:
+            more = os.read(fd, 65536)
+            if not more: sys.exit(0) if i else None
+            *lines, rest[i] = (rest[i] + more).split(b"\n")
+            for line in lines:
+                if i: do(json.loads(line))
+                else: open(f"{S}/shown", "ab").write(line + b"\n")
+    if os.path.exists(f"{S}/press"):
+        keys = open(f"{S}/press").read().split()
+        os.remove(f"{S}/press")
+        for key in keys:
+            if bound.get(key, "").endswith(f"script-message key {key}"): say(event="client-message", args=["key", key])
+            elif bound.get(key) == "quit": sys.exit(0)
+' "$S" "$lens" "$@"
 """
 NIMBIE: Final = """
 [camera nimbie]
@@ -2158,7 +2222,7 @@ class World:
         self.program("open", FAKE_OPEN)
         self.program("codesign", "")
         self.program("ffmpeg", FAKE_FFMPEG)
-        self.program("ffplay", FAKE_FFPLAY)
+        self.program("mpv", FAKE_MPV)
         self.launcher = folder / "launcher"
         self.tool(HERE)
         self._venv()
@@ -2195,6 +2259,11 @@ class World:
     def how(self, text: str) -> None:
         """How the stand-in ffmpeg behaves."""
         (self.folder / "how").write_text(text + "\n")
+
+    def over(self) -> str:
+        """What lies over the picture in the stand-in window; "": nothing yet."""
+        file = self.folder / "over"
+        return file.read_text() if file.exists() else ""
 
     def calls(self) -> str:
         file = self.folder / "calls"
@@ -2392,6 +2461,12 @@ class Turner:
     def ranges(self) -> dict[Axis, Range]:
         return {axis: Range(-180, 180, "") for axis in AXES}
 
+    def settings(self) -> list[Setting]:
+        return []
+
+    def set(self, name: str, value: float | bool) -> None:
+        raise AssertionError(name)
+
     def others(self) -> str:
         return "somebody else"
 
@@ -2494,7 +2569,7 @@ def t_uvc_reads(w: World, check: Checks) -> None:
     section = Section("desk", {"usb": "3564:FF02"}, w.state)
     c = control_uvc.Uvc(section, lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
     terminal = control_uvc.camera_terminal(TINY3)
-    check("the Tiny 3's camera terminal is found in its descriptor", terminal == control_uvc.Terminal(0, 1, 0x023E3A),
+    check("the Tiny 3's camera terminal is found in its descriptor", terminal == control_uvc.Terminal(0, 1, 0x023E3A, 3, 0xF7DF),
           terminal)
     check("its ranges are the ones it answers, in degrees", c.ranges() == {
         "pan": Range(-130, 130, ""), "tilt": Range(-90, 90, ""), "zoom": Range(0, 100, ""),
@@ -2884,14 +2959,16 @@ def t_instar_live_keys(w: World, check: Checks) -> None:
           and shown["tilt"] == Range(0, 100, "%"), shown)
     w.conf.write_text(w.conf.read_text().replace("90, left", "90, right"))
     t = Terminal(w, "-V", "live")
-    check("live -V says the numbers this camera has", t.shows("1 to 8 recall a preset, s then 1 to 8 saves one"), t.seen())
-    check("...and shows its own presets", t.shows("presets: 1 door, 3 2"), t.seen())
+    check("live shows its own presets", t.shows("presets: key 1: door, key 3: 2"), t.seen())
+    wait_for(lambda: "h: all keys" in w.over(), 20)
+    t.type("h")
+    check("...and the numbers this camera has", wait_for(lambda: "1 to 8" in w.over(), 20), w.over())
     t.type("3")
     check("a number turns it there", t.shows("(preset 3 2) [read back: preset 3;"), t.seen())
     t.type("\x1b[C")
     check("a cursor key by 2 percent", wait_for(lambda: camera.looks() == (72, 10)), camera.looks())
     t.type("s2tray\r")
-    check("s saves the view in the camera", t.shows("presets: 1 door, 2 tray, 3 2"), t.seen())
+    check("s saves the view in the camera", t.shows("presets: key 1: door, key 2: tray, key 3: 2"), t.seen())
     t.type("s9\x1b")
     check("...which has no ninth", t.shows("nothing was saved"), t.seen())
     camera.fault = "219"
@@ -3196,15 +3273,15 @@ def t_live(w: World, check: Checks) -> None:
     check("...which the window shows as well", shown[0]["pan"] < 0 and shown[-1]["pan"] == 30, (shown[0], shown[-1]))
     check("nothing of it is kept", w.films() == [] and "WARNING" not in err, (w.films(), err))
     check.has("the picture is turned, without sound, each one as it comes", "-vf transpose=1 -an -fps_mode passthrough", w.calls())
-    check.has("the window has the camera's name", "-window_title desk -- q closes it", w.calls())
+    check.has("the window has the camera's name", "--title=desk -- h: its keys", w.calls())
 
 
 def t_live_fails(w: World, check: Checks) -> None:
     w.how("blind=1")
     r = w.run("live", "nimbie")
-    check.has("no window: what ffplay said", "[1] built", r.all())
-    check.has("...is the error", "ERROR 075 [1]: nimbie: ffplay cannot show the picture [1] - Could not initialize SDL - "
-              "The video driver did not add any displays", r.err)
+    check.has("no window: what mpv said", "[1] built", r.all())
+    check.has("...is the error", "ERROR 075 [1]: nimbie: mpv cannot show the picture [1] - "
+              "Failed initializing any suitable GPU context!", r.err)
     check("...and nothing stays", w.films() == [], w.films())
     w.how("dies=5")
     r = w.run("live", "nimbie")
@@ -3212,8 +3289,8 @@ def t_live_fails(w: World, check: Checks) -> None:
               "Error during demuxing: Input/output error", r.err)
     check("...closes the window, and what ffmpeg said stays", [n.split(".", 1)[1] for n in w.films()] == ["log"], w.films())
     (w.folder / "calls").unlink()
-    (w.bin / "ffplay").unlink()
-    check.has("no ffplay: what brings it", "[1] ERROR 001 [1]: ffplay is not on the PATH", w.run("live", "nimbie").all())
+    (w.bin / "mpv").unlink()
+    check.has("no mpv: what brings it", "[1] ERROR 001 [1]: mpv is not on the PATH", w.run("live", "nimbie").all())
     check("...and the camera is not opened", " -i USB" not in w.calls(), w.calls())
 
 
@@ -3224,7 +3301,7 @@ OVER_THE_HOPPER: Final = DEFAULT_CONFIG.replace("pan       = ", "pan = -80 to 80
 def t_live_angles(w: World, check: Checks) -> None:
     """2026-12-23, a Tiny 3 on its side above a DVD loader, steered by hand to pan -1 tilt -93: "hard for me:
     understand where the problematic degrees are (left right, up down ... when I look at the picture)"."""
-    from live_angles import GREEN, PLATE, RED, YELLOW, Drawing, draw, ends
+    from live_view import GREEN, RED, YELLOW, Shown, drawn, ends, turned
     pan, tilt = Range(-80, 80, "", to="right"), Range(-60, 60, "", to="bottom")
     seen = [*ends("tilt", -93, tilt), *ends("pan", -1, pan)]
     check("each edge of the picture has its own end, and how far that is", seen == [
@@ -3233,43 +3310,37 @@ def t_live_angles(w: World, check: Checks) -> None:
     seen = [(far, colour) for _, _, far, colour in (*ends("tilt", -60, tilt), *ends("tilt", 51, tilt))]
     check("an end is no trespass, near it is yellow", seen == [("0 to go", YELLOW), ("120 to go", GREEN),
                                                                ("111 to go", GREEN), ("9 to go", YELLOW)], seen)
-    def dot(drawing: Drawing, x: int, y: int) -> tuple[int, ...]:
-        at = drawing.pam().index(b"ENDHDR\n") + 7 + 4 * (y * drawing.width + x)
-        return tuple(drawing.pam()[at:at + 4])
-    over = draw(Pose(-1, -93), {"pan": pan, "tilt": tilt}, 240, 320)
-    strips = [dot(over, *at) for at in ((120, 0), (120, 319), (0, 200), (239, 200))]
-    check("the strip at the edge it is past is red, the others are green", strips == [RED, GREEN, GREEN, GREEN], strips)
-    check("between them the picture is free", dot(over, 120, 200) == (0, 0, 0, 0), dot(over, 120, 200))
-    loose = draw(Pose(-1, -93), {"pan": Range(-130, 130, ""), "tilt": Range(-90, 90, "")}, 240, 320)
-    check("with no edges known no strip claims one", dot(loose, 120, 0) == (0, 0, 0, 0), dot(loose, 120, 0))
-    check("...and the ends stand below the angles", PLATE in {dot(loose, x, 45) for x in range(100, 140)})
+    can: dict[Axis, Range] = {"pan": pan, "tilt": tilt}
+    def strips(shown: Shown, wide: int) -> dict[str, str]:
+        """The colour of the strip along each edge; the others have none."""
+        places = {"top": (0, 0, wide, 6), "bottom": (0, 714, wide, 6), "left": (0, 0, 6, 720), "right": (wide - 6, 0, 6, 720)}
+        found = {(int(x), int(y), int(a), int(b)): colour for x, y, colour, a, b in re.findall(
+            r"pos\((\d+),(\d+)\)\\bord0.*?\\c&H(\w+)&\\p1\}m 0 0 l (\d+) 0 \d+ (\d+)", drawn(shown, wide))}
+        return {edge: found.get(place, "") for edge, place in places.items()}
+    now = Pose(-1, -93)
+    seen = strips(Shown(now, can), 540)
+    check("the strip at the edge it is past is red, the others are green", seen == {"top": RED, "bottom": GREEN, "left": GREEN, "right": GREEN}, seen)
+    seen = strips(Shown(now, can, 1), 960)
+    check("a picture turned clockwise takes its edges along", seen == {"right": RED, "left": GREEN, "top": GREEN, "bottom": GREEN}, seen)
+    check("...a quarter turn each time", [turned("top", n) for n in range(5)] == ["top", "right", "bottom", "left", "top"] and turned("", 1) == "")
+    seen = strips(Shown(now, dict(zip(can, (Range(-130, 130, ""), Range(-90, 90, ""))))), 540)
+    check("with no edges known no strip claims one", set(seen.values()) == {""}, seen)
+    seen = drawn(Shown(said="a {\\b1}word"), 540)
+    check("what a text says is never a command to who draws it", "a (/b1)word" in seen, seen)
     w.conf.write_text(OVER_THE_HOPPER)
     w.usb_is(usb_state(-1, -93))
     log = w.folder / "log"
-    p = w.start("-D", os.fspath(log), "live")
+    p = w.start("-D", os.fspath(log), "-V", "live")
     came = wait_for(lambda: log.exists() and "live, until" in log.read_text())
     w.usb_is(usb_state(-1, -50))
-    now = draw(Pose(-1, -50, 0, "auto"), {"pan": pan, "tilt": tilt}, 180, 320).pam()
-    def given() -> list[bytes]:
-        return [file.read_bytes() for file in w.folder.glob("tmp*/angles.pam")]
-    check("-V gives the window the drawing, and it follows the camera", came and wait_for(lambda: given() == [now], 20),
-          [d[:80] for d in given()])
+    check("-V writes the angles over the picture, and they follow the camera", came and wait_for(
+        lambda: "pan -1   tilt -50" in w.over() and "10 to go" in w.over(), 20), w.over())
     w.usb_is(usb_state(-1, -50, silent=1))
-    mute = draw(None, {"pan": pan, "tilt": tilt}, 180, 320).pam()
-    check("a camera that does not answer keeps its window, which says so", wait_for(lambda: given() == [mute], 20))
+    check("a camera that does not answer keeps its window, which says so", wait_for(lambda: "the camera does not answer" in w.over(), 20))
     w.usb_is(usb_state(-1, -50))
     (w.folder / "close").touch()
     out, err = p.communicate(timeout=60)
     check("...until that is closed", p.returncode == 0, (p.returncode, out, err))
-    check.has("it lies over the picture", "/angles.pam:f=image2:format_opts='loop=1\\:framerate=10'", w.calls())
-    for file in ("calls", "close", "shown"):
-        (w.folder / file).unlink()
-    p = w.start("live")
-    came = wait_for(lambda: (w.folder / "shown").exists())
-    (w.folder / "close").touch()
-    p.communicate(timeout=60)
-    check("without -V the picture is left alone", came and p.returncode == 0 and "angles.pam" not in w.calls(), w.calls())
-    check("nothing of it stays", list(w.folder.glob("tmp*")) == [], list(w.folder.glob("tmp*")))
 
 
 def t_bounds(w: World, check: Checks) -> None:
@@ -3326,22 +3397,32 @@ class Terminal:
 
 def t_keys(w: World, check: Checks) -> None:
     from live_keys import NAME as FITS, Keys
+    from live_window import Window
     master, own = pty.openpty()
-    with Keys(own) as keys:
+    shown: list[str] = []
+    class NoWindow:
+        """A window in which nothing is pressed."""
+        gone = True
+
+        def pressed(self) -> list[str]:
+            return []
+    with Keys(own, cast("Window", NoWindow())) as keys:
         def pressed(typed: str) -> list[str]:
             os.write(master, typed.encode())
             return [key for key in iter(lambda: keys.pressed(0.2), "")]
         check("a cursor key held down is one that counts, what follows it is not lost",
               (seen := pressed("\x1b[A" * 60 + "\x1bOB" + "s1")) == ["bottom", "s", "1"], seen)
+        check("...so is a + held down, and a cursor key after it is another", (seen := pressed("+" * 40 + "\x1b[A-")) == ["+", "top", "-"], seen)
         check("each other key counts as often as it is pressed", (seen := pressed("11q")) == ["1", "1", "q"], seen)
         check("a letter of two bytes is one", (seen := pressed("\u00e9")) == ["\u00e9"], seen)
-        for typed, wanted in (("ho/ p\x7fpper\r", "hopper"), ("\r", ""), ("x\x7f\x7f\r", ""), ("ab\x1b", None), ("a\x1b[Ab\n", "ab")):
+        for typed, wanted in (("ho/ p\x7fpper\r", "hopper"), ("\r", ""), ("x\x7f\x7f\r", ""), ("ab\x1b", None), ("a\x1b[Ab\n", "ab"), ("a--b\r", "a--b")):
             os.write(master, typed.encode())
             with contextlib.redirect_stdout(io.StringIO()):
-                seen = keys.answer("", FITS, lambda: False)
+                seen = keys.answer("", FITS, lambda: False, shown.append)
             check(f"typed {typed!r}: {wanted!r}", seen == wanted, seen)
+        check("what is typed is shown as it comes", shown[:3] == ["_", "h_", "ho_"], shown[:3])
         with contextlib.redirect_stdout(io.StringIO()):
-            check("a question ends with the window", keys.answer("", FITS, lambda: True) is None)
+            check("a question ends with the window", keys.answer("", FITS, lambda: True, shown.append) is None)
     os.close(master)
     os.close(own)
 
@@ -3349,16 +3430,14 @@ def t_keys(w: World, check: Checks) -> None:
 def t_live_keys(w: World, check: Checks) -> None:
     """2026-12-23: "can the preview also support cursor keys to move the camera", "s(ave) + NUMBER", "just NUMBER will
     recall the preset", "asking for a label on save, ENTER there means no label, ESC means abort the save"."""
-    from live_angles import draw
     w.conf.write_text(OVER_THE_HOPPER)
     w.usb_is(usb_state(0, -93))
     t = Terminal(w, "-V", "live")
-    check("it says its keys, and the presets", t.shows("in this terminal: cursor keys turn it, 1 to 9 recall a preset, s then 1 to 9 "
-          "saves one, q closes presets: none"), t.seen())
+    check("it says its keys, and the presets", t.shows("keys, in its window or on this terminal: h shows them all, q closes it presets: none"), t.seen())
     t.type("s1hopper\r")
     check("s, a number and a label save the view, past the range too", t.shows(
         "save this view as 1 to 9 (Esc: do not save): 1 its label: letters, digits, _ . - (Return: none, Esc: do not save): "
-        "hopper desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto presets: 1 hopper"), t.seen())
+        "hopper desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto presets: key 1: hopper saved: key 1 recalls it"), t.seen())
     for key, axis, way in (("D", "pan", -1), ("C", "pan", 1), ("B", "tilt", 1), ("A", "tilt", -1)):
         was = w.looks()[axis]
         t.type(f"\x1b[{key}")
@@ -3380,10 +3459,8 @@ def t_live_keys(w: World, check: Checks) -> None:
     t.type("s\x1b")
     check("...at the number too", t.shows("(Esc: do not save): nothing was saved") and w.presets() == ["1 hopper"], t.seen())
     t.type("s2\r")
-    check("Return alone: no label", t.shows("presets: 1 hopper, 2") and w.presets() == ["1 hopper", "2"], t.seen())
-    now = lambda: draw(Pose(round(w.looks()["pan"]), round(w.looks()["tilt"]), 0, "auto"), {"pan": Range(-80, 80, "", to="right"),
-                       "tilt": Range(-60, 60, "", to="bottom")}, 180, 320, ["1 hopper", "2"]).pam()
-    check("the picture shows them as well", wait_for(lambda: [f.read_bytes() for f in w.folder.glob("tmp*/angles.pam")] == [now()], 20))
+    check("Return alone: no label", t.shows("presets: key 1: hopper, key 2: a view without a label") and w.presets() == ["1 hopper", "2"], t.seen())
+    check("the picture shows them as well", wait_for(lambda: "\\Nkey 2: a view without a label" in w.over(), 20), w.over())
     for typed, wanted in (("s3hopper\r", "WARNING: save: hopper is the label of preset 1: nothing was saved"),
                           ("s3desk\r", "WARNING: save: desk is a camera"), ("s312\r", "WARNING: save: 12: a preset is a number"),
                           ("5", "there is no preset 5: s and 5 save the view as that")):
@@ -3392,9 +3469,100 @@ def t_live_keys(w: World, check: Checks) -> None:
     t.type("s1\r")
     check("a save over one says so before and after", t.shows("its label, in place of 1 hopper: letters") and t.shows(
         "desk: preset 1 = pan ") and t.shows("(was: hopper: pan 0 tilt -93 zoom 0 focus auto)"), t.seen())
+    check("what went wrong last stood over the picture, until the next key", "there is no preset" not in w.over(), w.over())
     t.type("q")
     check("q closes the window, and the terminal is as it was", (end := t.ended()) == "ended [0] as it was", end)
     check("nothing else of it stays", w.films() == [] and not list(w.folder.glob("tmp*")), w.films())
+
+
+def t_live_window_keys(w: World, check: Checks) -> None:
+    """2026-12-26: "I need keys in the preview to control the camera please "h" shows all available keys. Can the keys also
+    work when the preview window is active ?", "a key to change portrait + landscape mode", "keys for all that the osbot
+    has to offer"."""
+    w.conf.write_text(OVER_THE_HOPPER + NIMBIE)
+    w.usb_is(usb_state(0, -30))
+    told, shown = w.folder / "told_mpv", w.folder / "shown"
+    p = w.start("live")                                     # with no terminal at all
+    def press(*keys: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", " ".join(keys), 0o644)
+    def says(words: str) -> bool:
+        return wait_for(lambda: words in w.over(), 20)
+    def usb(key: str) -> float | None:
+        return w.looks().get(key)
+    check("what + and - change stands there from the start, and how to see the keys", says("+ -  zoom 0 (0 to 100)     h: all keys"), w.over())
+    check("without -V no angles lie over it", "to go" not in w.over(), w.over())
+    check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
+    press("h")
+    listed = says("turn the picture: portrait, landscape") and w.over()
+    check("h shows the keys, and all that c goes through", listed and "zoom, focus, exposure, gain, white" in listed and "flicker" in listed, listed)
+    press("h")
+    check("...and h again takes them away", wait_for(lambda: "portrait, landscape" not in w.over(), 20))
+    press("+")
+    check("+ zooms in", says("zoom 2 (0 to 100)") and usb("11") == 2, w.looks())
+    press("a")
+    check("what the camera cannot do by itself is said", says("zoom is set by hand only"), w.over())
+    press("c")
+    check("c is the next one, and a hands it back and forth", says("focus automatic") and (press("a"), says("focus 100 (0 to 100)"))[1] and usb("8") == 0, w.looks())
+    press("a")
+    says("focus automatic")
+    press("c")
+    check("exposure is automatic as well", says("exposure automatic"), w.over())
+    press("-")
+    check("- takes it by hand, a quarter less light", says("exposure 248 (1 to 2500)") and (usb("2"), usb("4")) == (1, 248), w.looks())
+    press("d")
+    check("d gives it back to the camera, in the way that camera has", says("exposure automatic") and usb("2") == 2, w.looks())
+    for name in ("gain 19 (1 to 128)", "white balance automatic", "backlight 9 (0 to 18)", "brightness 50 (0 to 100)"):
+        press("c")
+        check(f"...{name}", says(name), w.over())
+    press("+")
+    says("brightness 52")
+    press("d")
+    check("d is the camera's own default", says("brightness 50") and usb("picture 2") == 50, w.looks())
+    for name in ("contrast 50", "saturation 50", "hue 50", "sharpness 50", "flicker off"):
+        press("c")
+        says(name)
+    press("+")
+    check("a setting of words goes by words", says("flicker 50 Hz") and usb("picture 5") == 1, w.looks())
+    press("r")
+    check("r turns the picture, and says what keeps it so", says("for film and still too: rotate = 180 in the config")
+          and '["set_property", "video-rotate", 90]' in told.read_text(), w.over())
+    before = w.looks()["pan"]
+    press("DOWN")
+    check("...the cursor keys go with what is seen: what was right is now below", wait_for(lambda: w.looks()["pan"] > before + 0.5, 20), w.looks())
+    press("t")
+    check("t keeps a picture", says("picture kept: ") and w.film("jpg") == "a picture", w.films())
+    w.program("ffmpeg.real", 'for a; do :; done\necho "$*" >> "$S/calls"\ncp "$S/shown" "$a"\n')
+    fake = (w.bin / "ffmpeg").read_text()
+    write_atomic(w.bin / "ffmpeg", fake.replace("\ncase ", '\ncase " $* " in *" -display_rotation:v:0 "*) exec "$(dirname "$0")/ffmpeg.real" "$@" ;; esac\ncase ', 1), 0o755)
+    press("f")
+    check("f films, which is seen", says("filming") and wait_for(lambda: any(n.endswith(".part.ts") and (w.film("part.ts") or 1) for n in w.films()), 20), w.films())
+    press("f")
+    check("...and f again ends that: an .mp4, turned as the picture was seen", says("film kept: ") and wait_for(lambda: bool(w.film("mp4")), 20)
+          and "-display_rotation:v:0 -90 -i" in w.calls(), (w.films(), w.calls()))
+    press("s")
+    check("s asks in the window too", says("save this view as 1 to 9"), w.over())
+    press("1", "d", "e", "s", "k", "2", "ENTER")
+    check("...and takes the answer there", says("saved: key 1 recalls it") and w.presets() == ["1 desk2"], (w.presets(), w.over()))
+    came = len(shown.read_text().splitlines())
+    press("f")
+    says("filming until")
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("q in the window closes it", came and p.returncode == 0 and not err, (p.returncode, out, err))
+    kept = [n.split(".", 1)[1] for n in w.films()]
+    check("a film still running then is ended and kept; nothing else stays", sorted(kept) == ["jpg", "mp4", "mp4"], w.films())
+    for file in ("over", "told_mpv"):
+        (w.folder / file).unlink()
+    w.how("lens=1")
+    p = w.start("live", "nimbie")
+    check("a camera that cannot be steered has only the keys of the picture", says("h: all keys") and (press("h"), says("take a picture"))[1]
+          and "turn the camera" not in w.over() and "the next setting" not in w.over(), w.over())
+    press("t")
+    check("a picture the window does not give is said, not claimed", says("nimbie: the window gave no picture"), w.over())
+    press("CLOSE_WIN")
+    out, err = p.communicate(timeout=60)
+    check("...and the window stays until it is closed", p.returncode == 0 and "WARNING: nimbie: the window gave no picture" in flat(err), (p.returncode, out, err))
 
 
 def t_live_terminal(w: World, check: Checks) -> None:
@@ -3418,7 +3586,7 @@ def t_live_terminal(w: World, check: Checks) -> None:
     came = t.shows("live, until")
     (w.folder / "close").touch()
     end = t.ended(20)
-    check("behind a & it takes no keys, and is not stopped for asking", came and end.startswith("ended [0]") and "in this terminal:" not in t.seen(),
+    check("behind a & it takes no keys, and is not stopped for asking", came and end.startswith("ended [0]") and "Stopped" not in t.seen(),
           (end, t.seen()))
 
 
@@ -3426,24 +3594,32 @@ def t_live_real_ffmpeg(w: World, check: Checks) -> None:
     found = real_ffmpeg(w)
     if found is None:
         return check("skipped: there is no ffmpeg", True)
-    # in ffplay's place an ffmpeg that takes 10 pictures out of the pipe, and ends as a closed window does
-    w.program("ffplay", f'for a; do :; done\nexec {found}/ffmpeg -nostdin -v error -f mpegts -i "$a" -frames:v 10 "$S/%d.png"\n')
+    # in mpv's place an ffmpeg that takes 10 pictures out of the pipe, and ends as a closed window does
+    w.program("mpv", f'exec {found}/ffmpeg -v error -f mpegts -i pipe:0 -frames:v 10 "$S/%d.png"\n')
     r = w.run("live")
     check("what the real ffmpeg sends can be shown", r.rc == 0 and (w.folder / "10.png").is_file(), r.all())
     png = (w.folder / "10.png").read_bytes() if r.rc == 0 else b""
     check("...turned", struct.unpack(">II", png[16:24] or bytes(8)) == (48, 64), png[:24])
-    w.conf.write_text("[camera x]\npicture = test\nrotate = 90\ncontrol = uvc\nusb = 3564:ff02\ntilt = -60 to 60, bottom\n")
-    w.usb_is(usb_state(-1, -93))
-    # ...and lays the angles over a picture whose size only it knows: a pixel of its top edge, one of its bottom edge
+    mpv = next((f"{folder}/mpv" for folder in ("/opt/homebrew/bin", "/usr/local/bin") if os.access(f"{folder}/mpv", os.X_OK)), "")
+    if not mpv:
+        return check("skipped: there is no mpv", True)
+    # the real mpv, showing nothing: large pictures, which once filled the pipe and stood still at the first
     picture = w.folder / "tool" / "picture_test.py"
-    picture.write_text(picture.read_text().replace("64x48", "640x480"))
-    w.program("ffplay", f'for a; do [ "$prev" = -vf ] && f=$a; prev=$a; done\nexec {found}/ffmpeg -nostdin -v error -f mpegts '
-              '-i "$a" -vf "${f%?out]},format=rgb24[out]" -frames:v 1 -f rawvideo "$S/over.rgb"\n')
-    r = w.run("-V", "live")
-    raw = (w.folder / "over.rgb").read_bytes() if (w.folder / "over.rgb").is_file() else b""
-    top, bottom = raw[240 * 3:241 * 3], raw[(639 * 480 + 240) * 3:(639 * 480 + 241) * 3]
-    check("...with the angles over it, at the picture's own edges", r.rc == 0 and len(raw) == 480 * 640 * 3 and top[0] > 200 > 90 > top[1]
-          and bottom[1] > 180 > 90 > bottom[0], (r.all(), len(raw), top.hex(), bottom.hex()))
+    picture.write_text(picture.read_text().replace("testsrc=s=64x48:r=5", "testsrc=s=1920x1440:r=30"))
+    w.program("mpv", f'exec {mpv} --vo=null "$@"\n')
+    t = Terminal(w, "live")
+    came = t.shows("h shows them all")
+    t.type("f")
+    came = came and t.shows("filming until f is pressed again")
+    time.sleep(2)
+    t.type("f")
+    kept = t.shows("film kept: ") and re.search(r"film kept: (\S+\.mp4)", t.seen())
+    t.type("q")
+    end = t.ended()
+    counted = subprocess.run([f"{found}/ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0",
+                              kept[1]], capture_output=True, text=True, check=False).stdout.strip(",\n") if kept else ""
+    check("the real mpv takes a large picture on and on, films it, and closes", came and end == "ended [0] as it was" and counted.isdigit() and int(counted) > 15,
+          (came, end, counted, t.seen()))
 
 
 # ---- Ctrl-C and worse ----------------------------------------------------------------------------
@@ -3493,7 +3669,7 @@ def t_ctrl_c_live(w: World, check: Checks) -> None:
     ctrl_c(p)
     _, err = p.communicate(timeout=60)
     check("a Ctrl-C closes the live window: 130 and one line", began and p.returncode == 130 and flat(err).endswith(
-        "my-camera: interrupted (Ctrl-C) while nimbie was shown live: nothing is kept"), (p.returncode, err))
+        "my-camera: interrupted (Ctrl-C) while nimbie was shown live"), (p.returncode, err))
     check("...ffmpeg has ended, and nothing is left", w.films() == [], w.films())
 
 
@@ -4011,7 +4187,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_killed,
     t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,

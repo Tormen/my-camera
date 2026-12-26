@@ -35,9 +35,9 @@ turn	aim	the line that says it is there
 report	list together	all cameras are asked at once
 bounds_of	bounds	the config's bounds hold nothing: aim goes past them
 ranges	bounds	list and aim go by what the camera reports
-live	live angles	the drawing, and the filter that lays it over
-live	live real ffmpeg	ffmpeg itself takes the filter
-filter	live real ffmpeg	ffmpeg itself takes the filter
+live	live angles	what lies over the picture
+drawn	live angles	each edge its colour, turned with the picture
+Window	live real ffmpeg	the real mpv takes large pictures, a film, the end
 camera_app	mac app	built, signed, left alone, built again
 Presets	save	kept, said, turned to
 complete	completion words	what is offered after which words
@@ -67,7 +67,12 @@ live	live terminal	a Ctrl-C, a closed window, one that no TERM closes, a camera 
 terminal	live terminal	behind a & no keys are taken
 Steering	live keys	cursor keys, 1 to 9, s and a number, a label, q
 Keys	keys	a held key, letters, a question's answer
-draw	live keys	the presets in the picture
+drawn	live keys	the presets in the picture
+Window	live window keys	a key in the window, a picture, a film
+Steering	live window keys	every key, pressed in the window
+settings	live window keys	each setting, by itself, by hand, its default
+set	live window keys	each setting, by itself, by hand, its default
+beside	live window keys	a picture and a film under free names
 check_label	live keys	a label that is taken, a camera, digits alone
 check_label	save	every way a label is wrong
 save_view	save past its range	a view past what the camera reports

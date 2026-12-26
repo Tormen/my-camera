@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Final
 from urllib.parse import quote, urlencode
 
-from my_camera import OUT, TYPED, Axis, Err, Pose, Preset, Presets, Range, Section, number, only
+from my_camera import OUT, TYPED, Axis, Err, Pose, Preset, Presets, Range, Section, Setting, number, only
 
 ADDRESS: Final = re.compile(r"http://([\w.-]+)(?::(\d+))?/?")
 PATIENCE: Final = 5         # seconds
@@ -93,6 +93,13 @@ class Instar:
 
     def correct(self, to: Pose) -> None:
         self.move(to)
+
+    def settings(self) -> list[Setting]:
+        """None yet: its picture is set in its web page."""
+        return []
+
+    def set(self, name: str, value: float | bool) -> None:
+        raise AssertionError(f"{name}: it said it has none")
 
     def others(self) -> str:
         return "its home, park or alarm position may, or somebody on its own page or in its app"

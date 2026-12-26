@@ -15,13 +15,13 @@ import struct
 import time
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
-from my_camera import Axis, Clock, Err, Pose, Range, Section
+from my_camera import Axis, Clock, Err, Pose, Range, Section, Setting
 
 NEEDS: Final = ("pyusb",)   # macOS offers no command for USB control requests
 
-GET_CUR, GET_MIN, GET_MAX, GET_INFO, SET_CUR = 0x81, 0x82, 0x83, 0x86, 0x01
+GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_INFO, GET_DEF, SET_CUR = 0x81, 0x82, 0x83, 0x84, 0x86, 0x87, 0x01
 CAN_BE_SET: Final = 0x02    # in GET_INFO's answer
 TIMEOUT_MS: Final = 1000
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
@@ -50,15 +50,19 @@ def libusb() -> Backend | None:
     return cast("Backend | None", importlib.import_module("usb.backend.libusb1").get_backend())
 
 
+Part = Literal["lens", "picture"]     # the camera terminal, the processing unit: what the camera does before and after its sensor
+
+
 @dataclass(frozen=True)
 class Knob:
-    """One control of a UVC camera terminal: its bit in the terminal's bmControls, its selector, and
+    """One control of a UVC camera: its bit in the bmControls of its PART, its selector, and
     how its value is laid out; UNIT: how many of its steps are one of the numbers we print."""
     name: str
     bit: int
     selector: int
     layout: str
     unit: int = 1
+    part: Part = "lens"
 
 
 PANTILT: Final = Knob("pan and tilt", 11, 0x0D, "<ii", 3600)    # in 1/3600 of a degree
@@ -69,27 +73,57 @@ AUTOFOCUS: Final = Knob("autofocus", 17, 0x08, "<B")
 
 
 @dataclass(frozen=True)
+class Kept:
+    """A setting: its KNOB, the one that hands it to the camera itself (AUTO), and that one's value for by hand."""
+    knob: Knob
+    auto: Knob | None = None
+    by_hand: int = 0
+    words: tuple[str, ...] = ()
+
+
+# In the order they are gone through; what the camera does not list is left out
+SETTINGS: Final = (
+    Kept(ZOOM), Kept(FOCUS, AUTOFOCUS), Kept(Knob("exposure", 3, 0x04, "<I"), Knob("auto exposure", 1, 0x02, "<B"), 1),
+    Kept(Knob("gain", 9, 0x04, "<H", part="picture")),
+    Kept(Knob("white balance", 6, 0x0A, "<H", part="picture"), Knob("auto white balance", 12, 0x0B, "<B", part="picture")),
+    Kept(Knob("backlight", 8, 0x01, "<H", part="picture")), Kept(Knob("brightness", 0, 0x02, "<h", part="picture")),
+    Kept(Knob("contrast", 1, 0x03, "<H", part="picture")), Kept(Knob("saturation", 3, 0x07, "<H", part="picture")),
+    Kept(Knob("hue", 2, 0x06, "<h", part="picture")), Kept(Knob("sharpness", 4, 0x08, "<H", part="picture")),
+    Kept(Knob("flicker", 10, 0x05, "<B", part="picture"), words=("off", "50 Hz", "60 Hz", "by itself")))
+
+
+@dataclass(frozen=True)
 class Terminal:
     """The camera's own part of the USB device: where its requests go, and which knobs it lists."""
     interface: int
     unit: int
     controls: int
+    processing: int = 0             # the unit that works on the picture
+    its_controls: int = 0
 
     def lists(self, knob: Knob) -> bool:
-        return bool(self.controls >> knob.bit & 1)
+        return bool((self.controls if knob.part == "lens" else self.its_controls) >> knob.bit & 1)
+
+    def where(self, knob: Knob) -> int:
+        """KNOB's wIndex."""
+        return (self.unit if knob.part == "lens" else self.processing) << 8 | self.interface
 
 
 def camera_terminal(config: bytes) -> Terminal | None:
-    """The first camera terminal in CONFIG, a whole USB configuration descriptor; None: it has none."""
+    """The first camera terminal in CONFIG, a whole USB configuration descriptor, with the processing unit
+    beside it; None: it has none."""
     at, interface = 0, None
+    found: Terminal | None = None
     while at + 2 <= len(config) and config[at] >= 2:
         d = config[at:at + config[at]]
         if d[1] == 0x04:                                        # an interface: video, its control part?
             interface = d[2] if (d[5], d[6]) == (0x0E, 0x01) else None
-        elif interface is not None and d[1:3] == b"\x24\x02" and d[4:6] == b"\x01\x02":
-            return Terminal(interface, d[3], int.from_bytes(d[15:15 + d[14]], "little"))
+        elif found is None and interface is not None and d[1:3] == b"\x24\x02" and d[4:6] == b"\x01\x02":
+            found = Terminal(interface, d[3], int.from_bytes(d[15:15 + d[14]], "little"))
+        elif found and not found.processing and interface == found.interface and d[1:3] == b"\x24\x05":
+            found = dataclasses.replace(found, processing=d[3], its_controls=int.from_bytes(d[8:8 + d[7]], "little"))
         at += len(d)
-    return None
+    return found
 
 
 class Uvc:
@@ -130,6 +164,26 @@ class Uvc:
             if "focus" in can and can["focus"].auto and ask.get(GET_CUR, AUTOFOCUS)[0]:
                 return Pose(pan, tilt, zoom, "auto")
             return Pose(pan, tilt, zoom, focus)
+
+    def settings(self) -> list[Setting]:
+        found: list[Setting] = []
+        with self._opened() as ask:
+            for kept in SETTINGS:
+                if ask.can_set(kept.knob):
+                    value, low, high, step, usual = (ask.get(request, kept.knob)[0] for request in (GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF))
+                    auto = ask.get(GET_CUR, kept.auto)[0] != kept.by_hand if kept.auto and ask.can_set(kept.auto) else None
+                    found.append(Setting(kept.knob.name, value, low, high, max(1, step), usual, auto, kept.words))
+        return found
+
+    def set(self, name: str, value: float | bool) -> None:
+        kept = next(kept for kept in SETTINGS if kept.knob.name == name)
+        with self._opened() as ask:
+            if kept.auto and ask.can_set(kept.auto):
+                # by itself: as the camera comes, else the way the class has for a fixed lens (exposure's 8)
+                itself = next((usual for usual in ask.get(GET_DEF, kept.auto) if usual != kept.by_hand), 8 if kept.by_hand else 1)
+                ask.set(kept.auto, itself if value is True else kept.by_hand)
+            if not isinstance(value, bool):
+                ask.set(kept.knob, value)
 
     def move(self, to: Pose) -> None:
         can = self.ranges()
@@ -240,8 +294,7 @@ class Asker:
     terminal: Terminal
 
     def _transfer(self, kind: int, request: int, knob: Knob, data: array.array[int]) -> None:
-        self.backend.ctrl_transfer(self.handle, kind, request, knob.selector << 8,
-                                   self.terminal.unit << 8 | self.terminal.interface, data, TIMEOUT_MS)
+        self.backend.ctrl_transfer(self.handle, kind, request, knob.selector << 8, self.terminal.where(knob), data, TIMEOUT_MS)
 
     def can_set(self, knob: Knob) -> bool:
         return self.terminal.lists(knob) and bool(self.info(knob) & CAN_BE_SET)
