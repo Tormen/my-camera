@@ -2974,7 +2974,7 @@ def t_instar_live_keys(w: World, check: Checks) -> None:
     w.conf.write_text(w.conf.read_text().replace("90, left", "90, right"))
     t = Terminal(w, "-V", "live")
     check("live shows its own presets", t.shows("presets: key 1: door, key 3: 2"), t.seen())
-    wait_for(lambda: "h: all keys" in w.over(), 20)
+    wait_for(lambda: "help" in w.over(), 20)
     t.type("h")
     check("...and the numbers this camera has", wait_for(lambda: "1 to 8" in w.over(), 20), w.over())
     t.type("3")
@@ -3510,8 +3510,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     def stands(words: str) -> bool:
         return wait_for(lambda: words in line(), 20)
     check("how all is set stands there from the start, whatever is chosen, and how to see the keys", stands(
-        "zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
-        "flicker off rotate 90 Text off h: all keys"), line())
+        "+/- zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
+        "flicker off \u2190\u2191\u2193\u2192 move rotate 90 Text off help"), line())
     check("without -V no angles lie over it", "to go" not in w.over(), w.over())
     check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
     press("h")
@@ -3522,13 +3522,13 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     press("f")
     check("a setting chosen while they are shown: they say what + - a d do to it now", says("}focus: by hand") and "}focus: more, less" in w.over(), w.over())
     press("h")
-    check("...and h again takes them away", stands("rotate 90 Text off h: all keys"), line())
+    check("...and h again takes them away", stands("rotate 90 Text off help"), line())
     press("T")
     check("T takes the text away: \"T = text off ... to toggle the on-screen status on/off\"", wait_for(lambda: line() == "", 20), line())
     press("z", "a")
     check("...what a key answers is seen all the same", stands("zoom is set by hand only") and "exposure" not in line(), line())
     press("T")
-    check("...and T shows it again", stands("rotate 90 Text off h: all keys"), line())
+    check("...and T shows it again", stands("rotate 90 Text off help"), line())
     press("z", "+")
     check("+ zooms in", stands("zoom 2 focus") and usb("11") == 2, w.looks())
     w.usb_is(json.dumps({**w.looks(), "11": 40, "zoom_from": 40, "zoom_at": time.time(), "glides": 30}))
@@ -3557,11 +3557,15 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     stands("brightness 52")
     press("d")
     check("d is the camera's own default", stands("brightness 50") and usb("picture 2") == 50, w.looks())
+    high = set[int]()
     for key, name in (("g", "gain"), ("b", "white balance"), ("k", "backlight"), ("n", "contrast"), ("u", "saturation"), ("e", "hue"), ("p", "sharpness")):
         press(key)
-        check(f"{key} chooses {name}, which stands on a background of its own", wait_for(lambda: any(name in re.sub(r"\{[^}]*\}", "", part.split("{\\3c&H000000&")[0]) for part in w.over().split("&\\bord7}")[1:]), 20), w.over())
+        check(f"{key} chooses {name}, which stands on a background of its own", wait_for(lambda: any(name in re.sub(r"\{[^}]*\}", "", part.split("{\\3c&H000000&")[0]) for part in w.over().split("&\\bord7")[1:]), 20), w.over())
+        high.add(w.over().count("\\fs18\\bord2"))
     press("l", "+")
     check("a setting of words goes by words", stands("flicker 50 Hz") and usb("picture 5") == 1, w.looks())
+    high.add(w.over().count("\\fs18\\bord2"))
+    check("how all is set takes three lines, whatever is chosen: \"without adding a new line\"", high == {3}, high)
     press("r")
     check("r turns the picture, and says what keeps it so", says("for film and still too: rotate = 180 in the config")
           and '["set_property", "video-rotate", 90]' in told.read_text(), w.over())
@@ -3594,8 +3598,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         (w.folder / file).unlink()
     w.how("lens=1")
     p = w.start("live", "nimbie")
-    check("a camera that cannot be steered has only the keys of the picture", stands("rotate 0 Text off h: all keys") and (press("h"), says("take a picture"))[1]
-          and "turn the camera" not in w.over() and "zoom" not in w.over(), w.over())
+    check("a camera that cannot be steered has only the keys of the picture", stands("rotate 0 Text off help") and (press("h"), says("take a picture"))[1]
+          and "move" not in w.over() and "zoom" not in w.over(), w.over())
     press("t")
     check("a picture the window does not give is said, not claimed", says("nimbie: the window gave no picture"), w.over())
     press("CLOSE_WIN")

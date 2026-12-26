@@ -138,7 +138,7 @@ stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger an
 depends on how the camera stands and on `rotate`: turn it a little and see which way the view goes.
 
 **The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
-over the picture. A line at its foot says how all is set now, the chosen one on blue, the key of each yellow:
+over the picture. A line at its foot says how all is set now, the key of each yellow; what `+` and `-` change stands on blue, behind `+/-`:
 
 | key | what it does |
 |---|---|

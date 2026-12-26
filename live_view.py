@@ -24,7 +24,8 @@ STRIP: Final = 6                    # lines an edge's strip is wide
 LINE: Final = 26                    # from one line of text to the next
 SMALL: Final = 18                   # the letters of the line that says how all is set, and
 WIDTH: Final = 6.5                  # about how wide one of them is
-GAP: Final = "    "                 # between two settings there
+STEPS: Final = "+/-"                # the keys that change the chosen one, written before it
+GAP: Final = "   "                  # between two settings there
 
 
 def turned(edge: str, quarters: int) -> str:
@@ -71,14 +72,14 @@ class Row:
         before, key, after = plain(self.does).partition(self.key)
         name = f"{before}{{\\c&H{YELLOW}&}}{key}{{\\c&H{WHITE}&}}{after} {plain(self.now)}"
         # ASS has no background for a part of a line: an outline this wide closes to one
-        return f"{{\\3c&H{MARKED}&\\bord7}}{name}{{\\3c&H000000&\\bord2}}" if self.chosen else name
+        return f"{{\\3c&H{MARKED}&\\bord7\\c&H{YELLOW}&}}{STEPS}{{\\c&H{WHITE}&}} {name}{{\\3c&H000000&\\bord2}}" if self.chosen else name
 
 
 def lines_of(rows: Sequence[Row], wide: int) -> list[str]:
     """ROWS beside each other, in as many lines as a picture WIDE needs."""
     lines: list[list[Row]] = [[]]
     for row in rows:
-        if lines[-1] and sum(len(f"{r.does} {r.now}{GAP}") for r in (*lines[-1], row)) * WIDTH > wide:
+        if lines[-1] and sum(len(f"{f'{STEPS} ' if r.chosen else ''}{r.does} {r.now}{GAP}") for r in (*lines[-1], row)) * WIDTH > wide:
             lines.append([])
         lines[-1].append(row)
     return [GAP.join(row.written() for row in line) for line in lines]

@@ -90,7 +90,7 @@ SETTINGS: Final = (
     Kept(Knob("backlight", 8, 0x01, "<H", part="picture")), Kept(Knob("brightness", 0, 0x02, "<h", part="picture")),
     Kept(Knob("contrast", 1, 0x03, "<H", part="picture")), Kept(Knob("saturation", 3, 0x07, "<H", part="picture")),
     Kept(Knob("hue", 2, 0x06, "<h", part="picture")), Kept(Knob("sharpness", 4, 0x08, "<H", part="picture")),
-    Kept(Knob("flicker", 10, 0x05, "<B", part="picture"), words=("off", "50 Hz", "60 Hz", "by itself")))
+    Kept(Knob("flicker", 10, 0x05, "<B", part="picture"), words=("off", "50 Hz", "60 Hz", "auto")))
 
 
 @dataclass(frozen=True)

@@ -24,6 +24,7 @@ from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, 
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
+ARROWS: Final = "\u2190\u2191\u2193\u2192"      # the cursor keys, as they are shown
 UPRIGHT: Final[Mapping[Axis, str]] = {"pan": "right", "tilt": "top"}        # a camera whose config names no edge
 # The key that chooses a setting: a letter of its name, none that does something else here
 CHOOSES: Final[Mapping[str, str]] = {
@@ -163,7 +164,7 @@ class Steering:
         self._settings = self._camera.control.settings() if self._camera.control else []
         self._view.set(asked="", settings=[
             *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now()) for setting in self._settings),
-            Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "h: all keys")])
+            *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
         if self._view.shown.keys:
             self._view.set(keys=self._all_keys())
 
@@ -171,14 +172,16 @@ class Steering:
         """The setting that + and - change."""
         return self._settings[self._chosen]
 
+    def _turns(self) -> bool:
+        return "pan" in self._ranges or "tilt" in self._ranges
+
     def _rotate(self) -> int:
         """By how much the camera's own picture is turned here, clockwise."""
         return (int(self._camera.rotate or 0) + self._quarters * 90) % 360
 
     def _all_keys(self) -> list[Row]:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands."""
-        turns = "pan" in self._ranges or "tilt" in self._ranges
-        found = [Row("cursor keys", "turn the camera"), Row(f"1 to {self._last}", "recall a preset"), Row("s", "save this view as a preset")] if turns else []
+        found = [Row(ARROWS, "cursor keys: move the camera"), Row(f"1 to {self._last}", "recall a preset"), Row("s", "save this view as a preset")] if self._turns() else []
         if self._settings:
             now = self._now()
             found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now) for setting in self._settings]

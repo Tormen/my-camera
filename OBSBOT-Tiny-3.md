@@ -39,7 +39,7 @@ and turns it with `control = uvc` ([README](README.md), "The config").
   these be changed, its default in brackets: zoom 0 to 100 (0), focus 0 to 100 (automatic), exposure 1 to 2500
   (automatic; by hand 330), gain 1 to 128 (1), white balance 2000 to 10000 K in steps of 100 (automatic; by hand
   5000), backlight 0 to 18 (9), brightness, contrast, saturation, hue and sharpness 0 to 100 (50), flicker off,
-  50 Hz, 60 Hz or by itself (by itself). Read from the camera on 2026-12-26. Tracking, gestures, voice, its sound
+  50 Hz, 60 Hz or auto (auto). Read from the camera on 2026-12-26. Tracking, gestures, voice, its sound
   and its sleep are not among them: they are OBSBOT Center's.
 - **What is missing at the edge** comes in by 4:3 first, by turning second, by moving the camera away last. A
   step of the pan moves the picture about 1.3 times as far as one of the tilt.
