@@ -149,7 +149,7 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
 | `a` | the camera sets it by itself, or it is set by hand; focus, brightness and colours then stay as the camera had them: that takes some seconds, as the value is looked for in the picture |
 | `d` | its default, as the camera has it |
-| `r` | turn the picture by a quarter, portrait or landscape; it says what `rotate` keeps it so for `film` and `still` |
+| `r` | turn the picture by a quarter, with the scene in it; it says what `rotate` keeps it so for `film` and `still`. The camera films as it is mounted: for the same scene in landscape instead of portrait, the camera itself is turned, then `r` until the scene stands upright |
 | `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
 | `t` | take a picture of what is shown: `<base>.jpg` |
 | `T` | take away the text over the picture, or show it again; that a film is being made, a question and what a key answers are shown all the same |
