@@ -134,13 +134,16 @@ class Steering:
         self._film: Path | None = None      # under way
 
     def __enter__(self) -> Steering:
-        OUT.say("  keys, in its window or on this terminal: h shows them all, q closes it")
+        self._keys.__enter__()              # first: a key pressed as soon as it is named counts
         try:
+            OUT.say("  keys, in its window or on this terminal: h shows them all, q closes it")
             self._show_settings()
             self._show_presets()
         except Err as e:                    # the picture is there all the same
             OUT.warn(e.text, *e.hints)
-        self._keys.__enter__()              # last: what fails before it leaves the terminal as it is
+        except BaseException as e:          # what fails here leaves the terminal as it was
+            self._keys.__exit__(type(e), e, e.__traceback__)
+            raise
         return self
 
     def __exit__(self, kind: type[BaseException] | None, e: BaseException | None, trace: TracebackType | None) -> None:

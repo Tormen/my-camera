@@ -45,8 +45,8 @@ from types import FrameType, TracebackType
 from typing import Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.10"
-SCRIPT_COMMIT: Final = "2693ea2293"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.11"
+SCRIPT_COMMIT: Final = "125b86d420"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
@@ -1960,7 +1960,7 @@ class StandInUsb:
     Tiny 3, while no picture is open (`awake`, made by the stand-in ffmpeg) it is at pan -81, and a
     request to turn is accepted and does nothing. As the Tiny 3, an angle takes it down to tilt -59 only,
     a speed further, and a speed's pan goes the other way round, and moves nothing in its first 0.1 s;
-    `held`: no speed moves it. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
+    `held`: no speed moves it. `slow`: each request takes so many seconds. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
     wherever it looks by then. NOW: the time it goes by."""
 
     def __init__(self, file: Path, now: Callable[[], float] = time.time) -> None:
@@ -1993,6 +1993,7 @@ class StandInUsb:
 
     def _answer(self, bmRequestType: int, bRequest: int, wValue: int, wIndex: int, data: array.array[int]) -> int:
         state = self._state()
+        time.sleep(state.get("slow", 0))
         if state.get("silent"):
             raise OSError("[Errno 60] Operation timed out")
         config = NO_CONTROLS if state.get("no_controls") else TINY3
@@ -3487,6 +3488,12 @@ def t_live_keys(w: World, check: Checks) -> None:
     t.type("q")
     check("q closes the window, and the terminal is as it was", (end := t.ended()) == "ended [0] as it was", end)
     check("nothing else of it stays", w.films() == [] and not list(w.folder.glob("tmp*")), w.films())
+    # a release's own run, 2026-12-26: "none m filming until ...": the terminal echoed the m, and it was lost
+    w.usb_is(json.dumps({**w.looks(), "slow": 0.02}))
+    t = Terminal(w, "live")
+    came = t.shows("h shows them all")
+    t.type("q")
+    check("a key pressed as soon as the keys are named counts", came and (end := t.ended(20)) == "ended [0] as it was", t.seen())
 
 
 def t_live_window_keys(w: World, check: Checks) -> None:
