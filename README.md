@@ -147,7 +147,7 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
 | `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |
 | `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
-| `a` | the camera sets it by itself, or it is set by hand; the focus then stays where the camera had it: the first time that takes some seconds, as it is looked for |
+| `a` | the camera sets it by itself, or it is set by hand; focus, brightness and colours then stay as the camera had them: that takes some seconds, as the value is looked for in the picture |
 | `d` | its default, as the camera has it |
 | `r` | turn the picture by a quarter, portrait or landscape; it says what `rotate` keeps it so for `film` and `still` |
 | `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
@@ -259,6 +259,17 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-27 00:23 to 00:28  #FROM:an OBSBOT Tiny 3, filmed while its exposure, gain and white balance were changed over USB
+- It takes only exposures of its own and rounds down to one: 10, 16, 20, 25, 31, 42, 50, 63, 100, 125, 200, 250, 330 were
+  seen; 40 became 31, 80 became 63, and with 30 pictures a second nothing above 330 is taken. So a quarter more may be
+  rounded back to where it was.
+- A higher exposure is always brighter, a higher white balance always redder (at gain 19, mean brightness 68 at exposure
+  10, 121 at 31, 180 at 100, 210 at 330). So the value the automatic had is found by halving what is left. A new exposure
+  shows after 0.2 to 0.3 seconds, a new white balance after 0.5.
+- One step of its exposure is up to a tenth of the brightness, so it is met within about 5 percent. White balance by hand
+  has no green to set: at the nearest value the picture is slightly pinker than on automatic (mean red, green, blue 129,
+  116, 105 and 138, 114, 114).
 
 ### 2026-12-26 23:50 to 23:56  #FROM:an OBSBOT Tiny 3, its settings changed over USB and pictures measured
 - It takes no gain while its exposure is automatic: the request is accepted and the value stays. With the exposure by

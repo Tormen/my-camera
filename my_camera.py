@@ -2015,7 +2015,7 @@ class StandInUsb:
     request to turn is accepted and does nothing. As the Tiny 3, an angle takes it down to tilt -59 only,
     a speed further, and a speed's pan goes the other way round, and moves nothing in its first 0.1 s;
     `held`: no speed moves it. `stops_lost`: how many requests to stop turning get no answer. It sets the gain itself while
-    the exposure is automatic. `slow`: each request takes so many seconds. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
+    the exposure is automatic, and takes the next shorter one of its own exposures, as the Tiny 3 does. `slow`: each request takes so many seconds. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
     wherever it looks by then. NOW: the time it goes by."""
 
     def __init__(self, file: Path, now: Callable[[], float] = time.time) -> None:
@@ -2101,7 +2101,8 @@ class StandInUsb:
         if selector not in (0x0D, 0x0E):
             if selector == 0x0B:
                 state["zoom_from"], state["zoom_at"] = int.from_bytes(self._now(state, selector), "little"), self._time()
-            state[f"{selector}"] = int.from_bytes(data, "little")
+            value = int.from_bytes(data, "little")
+            state[f"{selector}"] = value if selector != 0x04 else max(its for its in (1, 10, 16, 20, 25, 31, 42, 50, 63, 100, 125, 200, 250, 330) if its <= value)
             return
         if self._asleep(state):
             return
@@ -2222,6 +2223,17 @@ def blur():
     # as a Tiny 3 over a desk was measured: sharp with its lens at 26, or wherever its autofocus has it
     with open(f"{S}/home/usb.json") as file: usb = json.load(file)
     return 4.1 if usb.get("8", 1) else 4.1 + abs(usb.get("6", 100) - 26) * 0.33
+def among(value, *seen):
+    # as a Tiny 3 over a desk was measured, 2026-12-27: what came at the value next below and above
+    for (low, less), (high, more) in zip(seen, seen[1:]):
+        if value <= high: return less + (more - less) * max(0, value - low) / (high - low)
+    return seen[-1][1]
+def light():
+    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    return 115 if usb.get("2", 2) != 1 else among(usb.get("4", 330), (10, 68), (16, 86), (20, 98), (25, 109), (31, 121), (50, 147), (63, 159), (100, 180), (125, 188), (200, 201), (330, 210))
+def warmth():
+    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    return 12 if usb.get("picture 11", 1) else among(usb.get("picture 10", 5000), (2000, -48), (3000, -14), (4000, 20), (4500, 28), (5000, 35), (7000, 47), (10000, 58))
 def do(told):
     c, data = told["command"], None
     with open(f"{S}/told_mpv", "a") as file: file.write(json.dumps(c) + chr(10))
@@ -2230,7 +2242,7 @@ def do(told):
     elif c[0] == "observe_property": say(event="property-change", id=c[1], name=c[2], data={"w": 1080, "h": 1440})
     elif c[0] == "screenshot-to-file" and not lens: open(c[1], "w").write("a picture")
     elif c[:2] == ["set_property", "stream-record"] and c[2] and not lens: open(c[2], "w").write("a film")
-    elif c == ["get_property", "vf-metadata/blur"]: data = {"lavfi.blur": f"{blur()}"}
+    elif c == ["get_property", "vf-metadata/measured"]: data = {"lavfi.blur": f"{blur()}", "lavfi.signalstats.YAVG": f"{light()}", "lavfi.signalstats.UAVG": "121", "lavfi.signalstats.VAVG": f"{121 + warmth()}"}
     say(request_id=told.get("request_id", 0), data=data, error="error running command" if lens and ("screenshot-to-file" in c or "stream-record" in c) else "success")
 while not os.path.exists(f"{S}/close"):
     for i, fd in enumerate((0, its.fileno())):
@@ -3630,8 +3642,27 @@ def t_live_window_keys(w: World, check: Checks) -> None:
           and stands(f"focus {number(held - 2)} exposure") and usb("8") == 0, (held, w.looks(), line()))
     press("d")
     stands("focus auto exposure")
-    press("x", "-")
-    check("- takes the exposure by hand, a quarter less light", stands("exposure 248 gain") and (usb("2"), usb("4")) == (1, 248), w.looks())
+    press("x", "a")
+    check("a takes the exposure by hand as bright as it was: \"Yes, hold them\"", says("as bright as it was") and usb("2") == 1
+          and usb("4") in (25, 31), (w.looks(), line()))
+    w.usb_is(json.dumps({**w.looks(), "4": 31}))
+    press("x", "+")
+    check("+ goes on until the camera takes it: a Tiny 3 rounds 39 back to 31", stands("exposure 42 gain"), (w.looks(), line()))
+    w.usb_is(json.dumps({**w.looks(), "4": 330}))
+    press("x", "+")
+    check("...and says so when there is no more", says("exposure stays 330: the camera did not take "), (w.looks(), line()))
+    press("d")
+    stands("exposure auto")
+    press("-")
+    check("- takes it by hand, less light than it had", stands("exposure 20 gain") or stands("exposure 16 gain"), (w.looks(), line()))
+    press("d")
+    stands("exposure auto")
+    press("b", "a")
+    check("a takes the white balance by hand with the colours as near as it gets", says("its colours as near as it gets") and wait_for(
+        lambda: usb("picture 11") == 0 and abs((usb("picture 10") or 0) - 3750) <= 200, 20), (w.looks(), line()))
+    press("a")
+    check("...and hands it back", stands("white balance auto") and usb("picture 11") != 0, (w.looks(), line()))
+    press("x")
     press("d")
     check("d gives it back to the camera, in the way that camera has", stands("exposure auto") and usb("2") == 2, w.looks())
     press("g", "+")

@@ -11,7 +11,8 @@ import socket
 import string
 import subprocess
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
+from math import inf
 from pathlib import Path
 from typing import Final, TextIO, cast
 
@@ -26,6 +27,11 @@ HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTR
 CLOSES_IN: Final = 2.0          # seconds a window gets to close
 ANSWERS_IN: Final = 6.0         # ...and to do what it is told: a large picture takes a second or two to write
 MEASURED: Final = 720           # pixels a picture is wide while it is measured: a larger one takes too long
+# what can be measured of a picture: the ffmpeg filter that does it, and the number in what that says
+MEASURES: Final[Mapping[str, tuple[str, Callable[[Mapping[str, str]], float]]]] = {
+    "blur": ("blurdetect", lambda says: float(says["lavfi.blur"])),                 # less: sharper
+    "light": ("signalstats", lambda says: float(says["lavfi.signalstats.YAVG"])),   # more: brighter
+    "warmth": ("signalstats", lambda says: float(says["lavfi.signalstats.VAVG"]) / float(says["lavfi.signalstats.UAVG"]))}  # more: redder
 HIGH: Final = 720               # what is written over the picture counts it as this many lines high
 
 
@@ -147,18 +153,22 @@ class Window:
         return self._ask("set_property", "stream-record", os.fspath(file) if file else "") is not None
 
     @contextlib.contextmanager
-    def measured(self) -> Generator[Callable[[], float]]:
-        """Within it the picture is measured, and coarser for that: gives how blurred it is at this moment, less when
-        it is sharper, infinite when that is not known."""
-        def blur() -> float:
-            answer = self._ask("get_property", "vf-metadata/blur") or {}
-            return float((cast("dict[str, str] | None", answer.get("data")) or {}).get("lavfi.blur", "inf"))
+    def measured(self, what: str) -> Generator[Callable[[], float]]:
+        """Within it one of MEASURES is taken of the picture, which is coarser for that: gives it as it is at this
+        moment, infinite when that is not known."""
+        by, number_in = MEASURES[what]
+        def measure() -> float:
+            answer = self._ask("get_property", "vf-metadata/measured") or {}
+            try:
+                return number_in(cast("dict[str, str] | None", answer.get("data")) or {})
+            except (KeyError, ZeroDivisionError):
+                return inf
         self._ask("set_property", "auto-window-resize", False)      # the window stays as large as it is
-        self._ask("vf", "add", f"@blur:lavfi=[scale={MEASURED}:-2,blurdetect]")
+        self._ask("vf", "add", f"@measured:lavfi=[scale={MEASURED}:-2,{by}]")
         try:
-            yield blur
+            yield measure
         finally:
-            self._ask("vf", "remove", "@blur")
+            self._ask("vf", "remove", "@measured")
 
     def failure(self, camera: str) -> Err:
         """The error for a window that could not be shown."""

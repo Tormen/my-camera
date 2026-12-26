@@ -69,7 +69,7 @@ Steering	live keys	cursor keys, 1 to 9, s and a number, a label, q
 Keys	keys	a held key, letters, a question's answer
 drawn	live keys	the presets in the picture
 Window	live window keys	a key in the window, a picture, a film
-_hold_focus	live window keys	the picture stays as sharp when the focus is taken by hand
+_hold	live window keys	the picture stays as sharp when the focus is taken by hand
 measured	live window keys	how blurred the picture is
 CHOOSES	live window keys	each setting's own key
 lines_of	live window keys	how all is set, in a line
@@ -104,7 +104,11 @@ end_by_signal	ended by signal	SIGTERM and SIGHUP keep the film, close the window
 entry	ended by signal	its exit status and its one line
 beside	live past midnight	the folder of its own day
 _stop	uvc by speed	a request to stop that is lost is sent again
-_as_sharp	live terminal	a Ctrl-C meanwhile: autofocus again
+_hold	live terminal	a Ctrl-C meanwhile: autofocus again
 _recall	live window keys	how all is set follows a view recalled
 _end_film	live window keys	an .mp4 that cannot be made: what came is kept
 keep_film	live window keys	a window that does not film
+same	live window keys	as bright, the same colours
+least	live window keys	as sharp
+KEPT	live window keys	what stays the same
+MEASURES	live window keys	what is measured of the picture

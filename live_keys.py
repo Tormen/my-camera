@@ -11,8 +11,8 @@ import termios
 import time
 import tty
 from collections.abc import Callable, Mapping
-from dataclasses import replace
-from math import inf
+from dataclasses import dataclass, replace
+from math import inf, sqrt
 from pathlib import Path
 from types import TracebackType
 from typing import Final
@@ -20,7 +20,7 @@ from typing import Final
 from live_view import Row, View, turned
 from live_window import ESC, Window
 from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Range, Recording, Setting, check_aim,
-                       check_label, pose_from, program, run_tool, save_view, turn)
+                       check_label, number, pose_from, program, run_tool, save_view, turn)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -32,7 +32,7 @@ CHOOSES: Final[Mapping[str, str]] = {
     "contrast": "n", "saturation": "u", "hue": "e", "sharpness": "p", "flicker": "l"}
 MORE: Final = ("+", "=")        # = : the + of a keyboard that has it there, without Shift
 HELD: Final = (*OPPOSITE, *MORE, "-")       # the keys that are held down
-AS_SHARP: Final = 1.04      # times the blur it had: no eye sees the difference
+TRIES: Final = 4            # presses a camera may round back to where it was, as an OBSBOT its exposure, till one is no use
 KEY: Final = re.compile(r"\x1b[\[O][0-?]*[ -/]*([@-~])|.", re.DOTALL)       # what one key sends
 
 
@@ -117,6 +117,50 @@ class Keys:
             return None
         finally:
             OUT.part("\n")
+
+
+@dataclass(frozen=True)
+class Kept:
+    """What stays the same in the picture when a setting is taken by hand."""
+    measure: str        # one of live_window's MEASURES
+    so: str             # as it is said
+    near: float         # so much off, as a part of it, no eye sees, or the camera's own steps are no finer
+    rests: float        # it changes by less from look to look once the camera has come to rest
+
+
+KEPT: Final[Mapping[str, Kept]] = {
+    "focus": Kept("blur", "as sharp as it was", 0.04, 0.02), "exposure": Kept("light", "as bright as it was", 0.07, 0.02),
+    "white balance": Kept("warmth", "its colours as near as it gets", 0.03, 0.005)}
+
+
+def least(look: Callable[[float], float], now: Setting, wanted: float, near: float) -> tuple[float, float]:
+    """The value of NOW's setting where LOOK gives no more than WANTED, or the least, and how far off that is, as a part of
+    it: downhill from where it is, by ever smaller steps."""
+    best, its, step = round(now.value), look(now.value), round(now.high - now.low) // 4
+    while step and wanted * (1 + near) < its < inf:
+        for value in (best - step, best + step):
+            if now.low <= value <= now.high and (there := look(value)) < its:
+                best, its = value, there
+                break
+        else:
+            step //= 2
+    return best, max(0.0, its / wanted - 1) if wanted < inf else inf
+
+
+def same(look: Callable[[float], float], now: Setting, wanted: float, near: float) -> tuple[float, float]:
+    """The value of NOW's setting where LOOK gives WANTED, and how far off that is, as a part of it. LOOK gives more for a
+    higher value, so half of what is left goes with each look; the first is at the value it had by hand."""
+    low, high, value = max(now.low, now.step), now.high, now.value
+    best, least_off = value, inf
+    while wanted < inf:
+        its = look(value)
+        if (off := abs(its / wanted - 1)) < least_off:
+            best, least_off = value, off
+        low, high = (value, high) if its < wanted else (low, value)
+        value = round(sqrt(low * high) / now.step) * now.step       # as light goes: twice, and twice again
+        if least_off <= near / 4 or not low < value < high or high < 1.05 * low:
+            break
+    return best, least_off
 
 
 class Steering:
@@ -300,58 +344,53 @@ class Steering:
             sent = now.usual if now.auto is None else None
             control.set(now.name, True if sent is None else sent)
         elif key != "a":
-            if now.name == "focus" and now.auto:
-                now = replace(now, value=self._hold_focus(control, now))
-            sent = now.next(key != "-")
-            control.set(now.name, sent)
+            if now.auto:
+                now = replace(now, value=self._hold(control, now), auto=False)
+            further = sent = now.next(key != "-")
+            for _ in range(TRIES):
+                control.set(now.name, further)
+                if next(its.value for its in control.settings() if its.name == now.name) != now.value:
+                    break
+                further = replace(now, value=further).next(key != "-")
         elif now.auto is None:
             self._say(f"{now.name} is set by hand only")
-        elif now.name == "focus" and now.auto:
-            self._hold_focus(control, now)
+        elif now.auto:
+            self._hold(control, now)
         else:
-            control.set(now.name, not now.auto)
+            control.set(now.name, True)
         self._show_settings()
-        if sent is not None and (stays := self._now()).value != sent:
+        if sent not in (None, now.value) and (stays := self._now()).value == now.value:
             itself = any(setting.name == "exposure" and setting.auto for setting in self._settings) and stays.name == "gain"
             self._say(f"{stays.name} stays {stays.now}: the camera did not take {replace(stays, value=sent).now}"
                       + (", it sets it itself while exposure is auto (x, then a)" if itself else ""))
 
-    def _hold_focus(self, control: Control, now: Setting) -> float:
-        """Takes the focus by hand where the camera has it, and gives that value. The camera does not say it, and goes to the
-        value it last had by hand: when the picture is not as sharp there, the one where it is is looked for."""
-        self._say("focus by hand: looking for the value the camera had it at")
+    def _hold(self, control: Control, now: Setting) -> float:
+        """Takes a setting by hand where the camera has it, and gives that value. The camera does not say it, and goes to
+        the value it last had by hand: when the picture is not the same there, the one where it is is looked for."""
+        kept = KEPT[now.name]
+        self._say(f"{now.name} by hand: looking for the value the camera had it at")
         try:
-            return self._as_sharp(control, now)
-        except BaseException:                   # a Ctrl-C too: later films would be blurred
+            with self._window.measured(kept.measure) as measure:
+                def look(value: float) -> float:
+                    """The measure at VALUE, once the picture has come to rest there."""
+                    control.set(now.name, value)
+                    self._view.sleep(0.3)
+                    was, its, looks = inf, measure(), 1
+                    while abs(its - was) > kept.rests * its and looks < 9:
+                        self._view.sleep(0.1)
+                        was, its, looks = its, measure(), looks + 1
+                    return its
+                limit = time.monotonic() + 1
+                while (wanted := measure()) == inf and time.monotonic() < limit:
+                    self._view.sleep(0.1)
+                best, off = (least if kept.measure == "blur" else same)(look, now, wanted, kept.near)
+            control.set(now.name, best)
+            best = next(setting.value for setting in control.settings() if setting.name == now.name)    # as the camera rounds it
+        except BaseException:                   # a Ctrl-C too: later films would be blurred, or dark
             with contextlib.suppress(Err):
-                control.set("focus", True)
+                control.set(now.name, True)
             raise
-
-    def _as_sharp(self, control: Control, now: Setting) -> float:
-        """The search itself: the camera is left at the value it gives."""
-        def look(value: float) -> float:
-            """How blurred it is at VALUE, once the lens has come to rest there."""
-            control.set("focus", value)
-            self._view.sleep(0.3)
-            was, its, looks = inf, blur(), 1
-            while abs(its - was) > 0.02 * its and looks < 9:
-                self._view.sleep(0.1)
-                was, its, looks = its, blur(), looks + 1
-            return its
-        with self._window.measured() as blur:
-            limit = time.monotonic() + 1
-            while (sharp := blur()) == inf and time.monotonic() < limit:
-                self._view.sleep(0.1)
-            best, least, step = round(now.value), look(now.value), round(now.high - now.low) // 4
-            while step and sharp * AS_SHARP < least < inf:         # downhill, by ever smaller steps
-                for value in (best - step, best + step):
-                    if now.low <= value <= now.high and (its := look(value)) < least:
-                        best, least = value, its
-                        break
-                else:
-                    step //= 2
-            control.set("focus", best)
-        self._say(f"focus {best} by hand, as sharp as it was" if least <= sharp * AS_SHARP < inf else "focus by hand: + and - until it is sharp")
+        self._say(f"{now.name} {number(best)} by hand, {kept.so}" if off <= kept.near else f"{now.name} by hand: + and - until it is right")
         return best
 
     def _ask(self, ended: Callable[[], bool]) -> tuple[int, str] | None:
