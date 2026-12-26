@@ -135,15 +135,16 @@ class Window:
 
     def turn(self, quarters: int) -> None:
         """Shows the picture turned clockwise by QUARTERS of a full turn."""
+        self._tell("set_property", "auto-window-resize", True)      # `measured` may have ended that
         self._tell("set_property", "video-rotate", quarters * 90)
 
     def keep_still(self, file: Path) -> bool:
         """The picture as it is seen now, without what is written over it, into FILE; whether it is there."""
         return self._ask("screenshot-to-file", os.fspath(file), "video") is not None
 
-    def keep_film(self, file: Path | None) -> None:
-        """All that comes from now on goes into FILE too, as it comes; None: no more of it."""
-        self._ask("set_property", "stream-record", os.fspath(file) if file else "")
+    def keep_film(self, file: Path | None) -> bool:
+        """All that comes from now on goes into FILE too, as it comes; None: no more of it. Whether it took that."""
+        return self._ask("set_property", "stream-record", os.fspath(file) if file else "") is not None
 
     @contextlib.contextmanager
     def measured(self) -> Generator[Callable[[], float]]:

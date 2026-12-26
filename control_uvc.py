@@ -27,7 +27,8 @@ TIMEOUT_MS: Final = 1000
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
 GETS_GOING: Final = 0.1     # seconds of a push in which nothing moves yet
 LONGEST: Final = 3.0        # seconds, for a camera nothing is known of yet
-GLIDES: Final = 5.0             # seconds until a setting has surely got to where it was sent
+GLIDES: Final = 5.0             # seconds until the zoom has surely got to where it was sent
+STOPS: Final = 5                # times a stop is sent before its failure is one
 LEARN_FROM: Final = 3       # degrees: a push meant to go less says nothing, read in whole degrees
 
 
@@ -140,7 +141,7 @@ class Uvc:
         self._ranges: dict[Axis, Range] | None = None
         # degrees a second of a push, < 0: it lowers the number, as the pan of a Tiny 3 does; learned
         self._rate: dict[Axis, float] = {"pan": -15, "tilt": 15}
-        self._sent: dict[str, tuple[float, float]] = {}             # a setting's value, and when it was sent
+        self._zoom_sent: tuple[float, float] | None = None          # to where, and when
         self._pushed: dict[Axis, tuple[float, float]] = {}          # from where, and for how long, < 0: the other way
         if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", self._usb):
             raise section.bad("029", "usb", "<vendor>:<product>, four hex digits each (3564:ff02)")
@@ -173,9 +174,8 @@ class Uvc:
             for kept in SETTINGS:
                 if ask.can_set(kept.knob):
                     value, low, high, step, usual = (ask.get(request, kept.knob)[0] for request in (GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF))
-                    sent, at = self._sent.get(kept.knob.name, (value, 0))
-                    if self._clock.monotonic() - at < GLIDES:   # the zoom of a Tiny 3 says where it is on its way there
-                        value = sent
+                    if kept.knob is ZOOM and self._zoom_sent and self._clock.monotonic() - self._zoom_sent[1] < GLIDES:
+                        value = self._zoom_sent[0]              # a Tiny 3 says where it is on its way there
                     auto = ask.get(GET_CUR, kept.auto)[0] != kept.by_hand if kept.auto and ask.can_set(kept.auto) else None
                     found.append(Setting(kept.knob.name, value, low, high, max(1, step), usual, auto, kept.words))
         return found
@@ -189,7 +189,8 @@ class Uvc:
                 ask.set(kept.auto, itself if value is True else kept.by_hand)
             if not isinstance(value, bool):
                 ask.set(kept.knob, value)
-                self._sent[name] = value, self._clock.monotonic()
+                if kept.knob is ZOOM:
+                    self._zoom_sent = value, self._clock.monotonic()
 
     def move(self, to: Pose) -> None:
         can = self.ranges()
@@ -203,6 +204,7 @@ class Uvc:
                 ask.set(PANTILT, pan if to.pan is None else to.pan, tilt if to.tilt is None else to.tilt)
             if to.zoom is not None:
                 ask.set(ZOOM, to.zoom)
+                self._zoom_sent = to.zoom, self._clock.monotonic()
             if to.focus == "auto":
                 ask.set(AUTOFOCUS, 1)
             elif to.focus is not None:
@@ -241,7 +243,18 @@ class Uvc:
                 ask.set(BY_SPEED, *((way, fast, 0, 0) if axis == "pan" else (0, 0, way, fast)))
                 self._clock.sleep(GETS_GOING + abs(lasts))
             finally:                                            # a Ctrl-C too: it would turn on to its end
+                self._stop(ask)
+
+    def _stop(self, ask: Asker) -> None:
+        """No more turning by speed; asked again when the camera does not answer, as one does now and then."""
+        for left in reversed(range(STOPS)):
+            try:
                 ask.set(BY_SPEED, 0, 0, 0, 0)
+                return
+            except OSError:
+                if not left:
+                    raise
+                self._clock.sleep(0.1)
 
     def _asked_ranges(self, ask: Asker) -> dict[Axis, Range]:
         """The axes the camera lists and lets be set, each with the limits it reports."""

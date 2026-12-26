@@ -41,7 +41,7 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
   save [<camera>] <preset>  keep where the camera looks now as <preset>; a new label gets
                             the lowest free number
 
-  -Q  errors only   -V  more detail   -D  each command run, and FILE as its log
+  -Q  errors and warnings only   -V  more detail   -D  each command run, and FILE as its log
   --create-config [FILE]    the default config, on stdout or into a new FILE
   --run-tests [FILTER]      the tests
   --version  -h
@@ -102,10 +102,10 @@ the machine's own last.
 **The state directory** is `$DATA_BASE_DIR/<user>/my-camera` (without a site file
 `/var/db/<user>/my-camera`), readable by its user only: films, presets, logins and the app described below.
 
-**Beside a still or film**, under the same name: `.log`, all ffmpeg said; for a film `.times`, when it
-began and when in it the command ran. **A film can be looked at while it is made**, as `.part.mp4`, a second or
-two behind. A `.part.mp4` or `.part.jpg` that stays is one that was not finished; the film shows all but its last
-moments, after a power cut too.
+**Beside a still or film**, under the same name: `.log`, all ffmpeg said; beside a film that ran to its end
+`.times`, when it began and when in it the command ran. What `live` keeps by a key has neither. **A film can
+be looked at while it is made**, as `.part.mp4`, a second or two behind. A `.part.mp4` or `.part.jpg` that
+stays is one that was not finished; the film shows all but its last moments, after a power cut too.
 
 **Presets.** `save` keeps where the camera looks, for every kind of camera alike. A preset has a
 number and, if you like, a label, and is called by either. `save hopper` takes the lowest free number;
@@ -142,11 +142,11 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 
 | key | what it does |
 |---|---|
-| cursor keys | turn the view that way while they are held; the config's edges say which angle that is |
+| cursor keys | turn the view that way while they are held; the edges in the config's `pan` and `tilt` say which angle that is: without them it may go the other way |
 | `1` to `9` | turn it to that preset |
 | `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
 | `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |
-| `+` `-` | more or less of it; what the camera set by itself is set by hand from then on |
+| `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
 | `a` | the camera sets it by itself, or it is set by hand; the focus then stays where the camera had it: the first time that takes some seconds, as it is looked for |
 | `d` | its default, as the camera has it |
 | `r` | turn the picture by a quarter, portrait or landscape; it says what `rotate` keeps it so for `film` and `still` |
@@ -168,13 +168,13 @@ preset is not: wherever the camera looked when you saved it, there it is turned 
 **A sleeping camera** ignores a turn and says it looks where it sleeps, which is what `list` then shows.
 So `aim` and `save` open its picture first, which wakes it, and keep nothing of that picture.
 
-**Every film ends with where the camera looked.** Some cameras turn by themselves (tracking,
+**`film` ends with where the camera looked.** Some cameras turn by themselves (tracking,
 gestures) or are turned by another program. When the camera looks elsewhere at the end than when
 the film began, `film` says so: a WARNING, never a failure.
 
 **The login of a network camera** is one line, `user:password`, in `logins/<camera>` in the state directory
 or in the file `login_file` names, readable by you only (`chmod 600`). It is on no command line and in no
-other file, and my-camera takes it out of everything ffmpeg says before showing or logging it. Write it in
+other file, and my-camera takes the password out of everything ffmpeg says before showing or logging it. Write it in
 an editor: `(umask 077; vi <file>)`. Give my-camera a user of its own on the camera, limited to live video
 and turning, without two-factor login. Whether such a user may also save presets is not known.
 
@@ -240,10 +240,11 @@ $ my-camera live hopper
 
 `ffmpeg [255]` is how ffmpeg ends when it is told to: the file is whole.
 
-The command's times count from where the film begins, its first sound or picture. `film --seconds N`
-films N seconds from the moment the camera stands still, and 2 s more. A Ctrl-C while a command is
-filmed is the command's. It ends a film of N seconds, whose part so far is kept; of a still it leaves
-nothing.
+The command's times count from where the film begins, its first sound or picture. `film --seconds N` films N
+seconds from the moment the camera stands still, and 2 s more. A Ctrl-C while a command is filmed is the
+command's. It ends a film of N seconds, whose part so far is kept, however often it is pressed; of a still it
+leaves nothing. A kill (SIGTERM) or a closed terminal (SIGHUP) does the same, with exit 143 or 129; a command
+being filmed runs on.
 
 ## A new kind of camera
 
@@ -258,6 +259,13 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-26 23:50 to 23:56  #FROM:an OBSBOT Tiny 3, its settings changed over USB and pictures measured
+- It takes no gain while its exposure is automatic: the request is accepted and the value stays. With the exposure by
+  hand, gain follows.
+- Exposure and white balance, taken off automatic, go to the value last set by hand, as focus does; what the automatic
+  had found is not reported. So the picture jumps: exposure 250 at gain 1 was about a quarter darker, white balance 2900
+  turned it blue (mean red, green, blue 128, 117, 106 became 108, 117, 132).
 
 ### 2026-12-26 23:10  #FROM:an OBSBOT Tiny 3, its zoom sent to a value and asked over and over
 - The zoom glides, about 30 of its 100 a second, and says where it is by then, not where it was sent: a step counted

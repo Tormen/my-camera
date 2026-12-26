@@ -60,7 +60,8 @@ class Keys:
 
     def __exit__(self, kind: type[BaseException] | None, e: BaseException | None, trace: TracebackType | None) -> None:
         if self._fd is not None and self._was is not None:
-            termios.tcsetattr(self._fd, termios.TCSAFLUSH, self._was)       # what is left was not meant for the shell
+            with contextlib.suppress(termios.error):    # closed meanwhile
+                termios.tcsetattr(self._fd, termios.TCSAFLUSH, self._was)       # what is left was not meant for the shell
 
     def _read(self, wait: float) -> str:
         """What was typed on the terminal, within WAIT seconds; "": nothing."""
@@ -239,8 +240,10 @@ class Steering:
             self._end_film()
             self._show_settings()
         elif key == "m":
-            self._film = self._rec.beside("part.ts")
-            self._window.keep_film(self._film)
+            file = self._rec.beside("part.ts")
+            if not self._window.keep_film(file):
+                raise Err("096", f"{self._camera.name}: the window does not film", 1, f"into {file}")
+            self._film = file
             self._view.set(filming=True)
             self._show_settings()
             self._say(f"filming until m is pressed again: {self._film}")
@@ -253,10 +256,15 @@ class Steering:
         if part is None or not part.exists():
             raise Err("093", f"{self._camera.name}: no film came, it was ended too soon", 1)
         file = part.with_name(part.name.replace(".part.ts", ".mp4"))
-        done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-display_rotation:v:0", f"{-90 * self._quarters}",
-                         "-i", os.fspath(part), "-c", "copy", "-movflags", "+faststart", os.fspath(file)], "the film as it came, in an .mp4")
-        if done.returncode:
-            raise Err("094", f"{self._camera.name}: no .mp4 of the film [{done.returncode}]", 1, *done.stderr.splitlines()[:2], f"as it came: {part}")
+        under_way = file.with_suffix(".part.mp4")       # by its own name only once it is whole
+        try:
+            done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-display_rotation:v:0", f"{-90 * self._quarters}",
+                         "-i", os.fspath(part), "-c", "copy", "-movflags", "+faststart", os.fspath(under_way)], "the film as it came, in an .mp4", limit=None)
+            if done.returncode:
+                raise Err("094", f"{self._camera.name}: no .mp4 of the film [{done.returncode}]", 1, *done.stderr.splitlines()[:2], f"as it came: {part}")
+            under_way.replace(file)
+        finally:
+            under_way.unlink(missing_ok=True)
         part.unlink()
         self._say(f"film kept: {file}")
 
@@ -281,7 +289,7 @@ class Steering:
 
     def _change(self, control: Control, key: str) -> None:
         """What KEY does to the chosen setting, or which one it chooses."""
-        now = self._now()
+        now, sent = self._now(), None
         if key in CHOOSES.values():
             its = [n for n, setting in enumerate(self._settings) if CHOOSES[setting.name] == key]
             if not its:
@@ -289,11 +297,13 @@ class Steering:
                 return
             self._chosen = its[0]
         elif key == "d":
-            control.set(now.name, now.usual if now.auto is None else True)
+            sent = now.usual if now.auto is None else None
+            control.set(now.name, True if sent is None else sent)
         elif key != "a":
             if now.name == "focus" and now.auto:
                 now = replace(now, value=self._hold_focus(control, now))
-            control.set(now.name, now.next(key != "-"))
+            sent = now.next(key != "-")
+            control.set(now.name, sent)
         elif now.auto is None:
             self._say(f"{now.name} is set by hand only")
         elif now.name == "focus" and now.auto:
@@ -301,10 +311,24 @@ class Steering:
         else:
             control.set(now.name, not now.auto)
         self._show_settings()
+        if sent is not None and (stays := self._now()).value != sent:
+            itself = any(setting.name == "exposure" and setting.auto for setting in self._settings) and stays.name == "gain"
+            self._say(f"{stays.name} stays {stays.now}: the camera did not take {replace(stays, value=sent).now}"
+                      + (", it sets it itself while exposure is auto (x, then a)" if itself else ""))
 
     def _hold_focus(self, control: Control, now: Setting) -> float:
         """Takes the focus by hand where the camera has it, and gives that value. The camera does not say it, and goes to the
         value it last had by hand: when the picture is not as sharp there, the one where it is is looked for."""
+        self._say("focus by hand: looking for the value the camera had it at")
+        try:
+            return self._as_sharp(control, now)
+        except BaseException:                   # a Ctrl-C too: later films would be blurred
+            with contextlib.suppress(Err):
+                control.set("focus", True)
+            raise
+
+    def _as_sharp(self, control: Control, now: Setting) -> float:
+        """The search itself: the camera is left at the value it gives."""
         def look(value: float) -> float:
             """How blurred it is at VALUE, once the lens has come to rest there."""
             control.set("focus", value)
@@ -314,7 +338,6 @@ class Steering:
                 self._view.sleep(0.1)
                 was, its, looks = its, blur(), looks + 1
             return its
-        self._say("focus by hand: looking for the value the camera had it at")
         with self._window.measured() as blur:
             limit = time.monotonic() + 1
             while (sharp := blur()) == inf and time.monotonic() < limit:
@@ -347,7 +370,10 @@ class Steering:
     def _recall(self, control: Control, number: str) -> None:
         if preset := self._camera.presets.get(number):
             check_aim(self._camera, preset.pose, str(preset))
-            turn(self._camera, control, preset.pose, str(preset), clock=self._view)
+            try:
+                turn(self._camera, control, preset.pose, str(preset), clock=self._view)
+            finally:
+                self._show_settings()                   # its zoom and focus
         else:
             self._say(f"there is no preset {number}: s and {number} save the view as that")
 

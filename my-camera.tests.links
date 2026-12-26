@@ -99,3 +99,12 @@ shown_ranges	instar live keys	the config's range in the camera's unit
 make_camera	instar	who keeps the presets
 Rtsp	rtsp real ffmpeg	ffmpeg takes the address on its standard input, the login is right, percent-encoded
 heard	instar	-D: what was asked and what was said
+undisturbed	ctrl c filming	a second Ctrl-C while a film is finished
+end_by_signal	ended by signal	SIGTERM and SIGHUP keep the film, close the window, leave nothing; not under nohup
+entry	ended by signal	its exit status and its one line
+beside	live past midnight	the folder of its own day
+_stop	uvc by speed	a request to stop that is lost is sent again
+_as_sharp	live terminal	a Ctrl-C meanwhile: autofocus again
+_recall	live window keys	how all is set follows a view recalled
+_end_film	live window keys	an .mp4 that cannot be made: what came is kept
+keep_film	live window keys	a window that does not film
