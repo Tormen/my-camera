@@ -153,8 +153,10 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
 | `t` | take a picture of what is shown: `<base>.jpg` |
 | `T` | take away the text over the picture, or show it again; that a film is being made, a question and what a key answers are shown all the same |
-| `h` | show these keys, or take them away: only those this camera has a use for |
+| `h` | show these keys, in the order of the alphabet, or take them away: only those this camera has a use for. One that does nothing now is grey, and says when it does |
 | `q` | close the window; a film still running is ended and kept |
+
+The window opens where it last stood, and as large, for each camera; where that screen is gone, macOS places it.
 
 A setting stays in the camera until it is changed again, for `film`, `still` and other programs too. While `m`
 films, the film can be looked at as `.part.ts`.
@@ -259,6 +261,12 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-27 01:25  #FROM:macOS 26 (CoreGraphics) and mpv 0.42.0, tried with a test picture
+- macOS tells every program where any other's windows stand, without a permission (`CGWindowListCopyWindowInfo`, about
+  1 ms a call); only their titles and pictures need one. mpv itself does not say where its window is.
+- macOS counts in points, mpv's `--geometry` in pixels: 2 for a point on a Retina screen. mpv leaves out the menu bar and
+  the Dock when it counts, unless told `--macos-geometry-calculation=whole`; then `WIDTH+LEFT+TOP` is exactly the place.
 
 ### 2026-12-27 00:23 to 00:28  #FROM:an OBSBOT Tiny 3, filmed while its exposure, gain and white balance were changed over USB
 - It takes only exposures of its own and rounds down to one: 10, 16, 20, 25, 31, 42, 50, 63, 100, 125, 200, 250, 330 were

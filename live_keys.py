@@ -163,6 +163,11 @@ def same(look: Callable[[float], float], now: Setting, wanted: float, near: floa
     return best, least_off
 
 
+def once(setting: Setting) -> str:
+    """When the camera takes a value for SETTING; "": now."""
+    return f"once {setting.once}" if setting.once else ""
+
+
 class Steering:
     """What the keys do to one camera and to its picture in WINDOW, within `with`. While it turns, VIEW goes on being
     up to date. A film still running at the end is ended and kept."""
@@ -211,7 +216,7 @@ class Steering:
         """What can be changed, as it stands now, and which of it + and - change."""
         self._settings = self._camera.control.settings() if self._camera.control else []
         self._view.set(asked="", settings=[
-            *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now()) for setting in self._settings),
+            *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now(), once(setting)) for setting in self._settings),
             *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
         if self._view.shown.keys:
             self._view.set(keys=self._all_keys())
@@ -228,18 +233,23 @@ class Steering:
         return (int(self._camera.rotate or 0) + self._quarters * 90) % 360
 
     def _all_keys(self) -> list[Row]:
-        """Each key this camera has a use for, with what it does; each setting it has, and how that stands."""
-        found = [Row(ARROWS, "cursor keys: move the camera"), Row(f"1 to {self._last}", "recall a preset"), Row("s", "save this view as a preset")] if self._turns() else []
+        """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
+        first, then the letters as in the alphabet."""
+        found = [Row(ARROWS, "cursor keys: move the camera"), Row(
+            f"1 to {self._last}", "recall a preset", active="" if any(preset.number <= 9 for preset in self._camera.presets.all()) else "once s saved one"), Row("s", "save this view as a preset")] if self._turns() else []
         if self._settings:
             now = self._now()
-            found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now) for setting in self._settings]
-            found.append(Row("+  -", f"{now.name}: more, less"))
+            found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now, active=once(setting)) for setting in self._settings]
+            found.append(Row("+  -", f"{now.name}: more, less", active=once(now)))
             if now.auto is not None:
                 found.append(Row("a", f"{now.name}: {'by hand' if now.auto else 'auto'}"))
-            found.append(Row("d", f"{now.name}: its default"))
-        return [*found, Row("r", f"turn the picture: rotate {self._rotate()}"),
+            elif by_itself := [setting.name for setting in self._settings if setting.auto is not None]:
+                found.append(Row("a", "auto", active=f"for {', '.join(by_itself)}"))
+            found.append(Row("d", f"{now.name}: default", active=once(now) or ("" if now.value != now.usual or now.auto is False else "once by hand" if now.auto else "once changed")))
+        found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
                 Row("t", "take a picture"), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
+        return sorted(found, key=lambda row: (row.key.lower(), row.key.isupper()) if row.key.isalpha() else ("", False))
 
     def next(self, ended: Callable[[], bool]) -> bool:
         """Waits a moment for a key and does what it is for; False: it is the one that closes the window. What

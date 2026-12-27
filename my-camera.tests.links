@@ -112,3 +112,9 @@ same	live window keys	as bright, the same colours
 least	live window keys	as sharp
 KEPT	live window keys	what stays the same
 MEASURES	live window keys	what is measured of the picture
+place_of	live place	macOS itself is asked
+screens	live place	macOS itself is asked
+_where	live window place	where it opens
+_kept	live window place	what was written down
+_keep	live window place	what is written down
+closed	live window place	where it stands is seen while it is open

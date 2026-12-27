@@ -12,11 +12,13 @@ import string
 import subprocess
 import time
 from collections.abc import Callable, Generator, Mapping
+from dataclasses import asdict, replace
 from math import inf
 from pathlib import Path
 from typing import Final, TextIO, cast
 
-from my_camera import OUT, Err, program
+import live_place
+from my_camera import OUT, Err, program, write_atomic
 
 ESC: Final = "\x1b"
 # mpv's name of a key -> what a terminal's key is called here (live_keys): a cursor key by the edge it is for
@@ -32,19 +34,45 @@ MEASURES: Final[Mapping[str, tuple[str, Callable[[Mapping[str, str]], float]]]] 
     "blur": ("blurdetect", lambda says: float(says["lavfi.blur"])),                 # less: sharper
     "light": ("signalstats", lambda says: float(says["lavfi.signalstats.YAVG"])),   # more: brighter
     "warmth": ("signalstats", lambda says: float(says["lavfi.signalstats.VAVG"]) / float(says["lavfi.signalstats.UAVG"]))}  # more: redder
+LOOKS_EVERY: Final = 0.5       # seconds from one look at where it stands to the next
 HIGH: Final = 720               # what is written over the picture counts it as this many lines high
 
 
-class Window:
-    """The picture that comes through the pipe PICTURE, in a window with TITLE, within `with`."""
+def _kept(place: Path) -> live_place.Place | None:
+    """What PLACE says; None: nothing that can be used."""
+    try:
+        return live_place.Place(**{name: int(value) for name, value in json.loads(place.read_text()).items()})
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
-    def __init__(self, title: str, picture: Path, said: TextIO) -> None:
+
+def _where(stands: live_place.Place | None) -> list[str]:
+    """What opens mpv's window where it STANDS; nothing when that screen is gone, or no longer reaches there. Its height
+    follows from the picture."""
+    there = live_place.screens() if stands else []
+    if not stands or stands.screen >= len(there):
+        return []
+    its = there[stands.screen]
+    if not (0 <= stands.left + stands.wide / 2 < its.wide and 0 <= stands.top < its.high):
+        return []
+    wide, left, top = (round(points * its.pixels) for points in (stands.wide, stands.left, stands.top))
+    return [f"--screen={stands.screen}", "--macos-geometry-calculation=whole", f"--geometry={wide}+{left}+{top}"]
+
+
+class Window:
+    """The picture that comes through the pipe PICTURE, in a window with TITLE, within `with`. PLACE is the file that keeps
+    where it stood, which is where it opens again."""
+
+    def __init__(self, title: str, picture: Path, said: TextIO, place: Path) -> None:
         self._mpv, self._title, self._picture, self._said = program("mpv"), title, picture, said
         self._mine, self._its = socket.socketpair()
         self._rest = b""
         self._keys: list[str] = []
         self.wide = HIGH                # as HIGH counts
         self.gone = False               # it answers no more: closed, or about to be
+        self._place, self._stands = place, _kept(place)
+        self._turned = False            # a quarter: its size says width for height
+        self._looks_at = 0.0
         self._asked = 0
         self._answers: dict[int, dict[str, object]] = {}    # to what was asked
 
@@ -52,7 +80,7 @@ class Window:
         argv = [self._mpv, "--no-config", "--no-terminal", "--msg-level=all=error", "--profile=low-latency", "--untimed", "--no-cache",
                 "--no-audio", "--osc=no", "--load-scripts=no", "--ytdl=no", "--input-default-bindings=no", "--input-media-keys=no",
                 "--ontop", "--autofit-larger=90%x85%", f"--title={self._title}", "--screenshot-jpeg-quality=95",
-                "--demuxer-lavf-format=mpegts", "--demuxer-lavf-probesize=200000", f"--input-ipc-client=fd://{self._its.fileno()}", "-"]
+                "--demuxer-lavf-format=mpegts", "--demuxer-lavf-probesize=200000", f"--input-ipc-client=fd://{self._its.fileno()}", *_where(self._stands), "-"]
         OUT.command(argv, "the window; it reads the picture from a pipe")
         # opened for both: for reading alone it would wait here for ffmpeg, which macOS may first ask about. By its
         # name mpv cannot have the pipe: it opens a file twice to see what it is, and the first close ends ffmpeg
@@ -84,9 +112,21 @@ class Window:
         return self._mine.fileno()
 
     def closed(self) -> int | None:
-        """mpv's exit status once the window is closed."""
+        """mpv's exit status once the window is closed. This is asked all the time, so here it is seen where it stands."""
         self._hear()
+        if time.monotonic() >= self._looks_at:
+            self._looks_at = time.monotonic() + LOOKS_EVERY
+            if stands := live_place.place_of(self._shown.pid):
+                self._keep(replace(stands, wide=stands.high, high=stands.wide) if self._turned else stands)
         return self._shown.poll()
+
+    def _keep(self, stands: live_place.Place) -> None:
+        """Writes down that it STANDS there, when that is news. It is no reason to end when that cannot be written."""
+        if stands != self._stands:
+            self._stands = stands
+            with contextlib.suppress(OSError):
+                self._place.parent.mkdir(exist_ok=True)
+                write_atomic(self._place, json.dumps(asdict(stands)) + "\n", 0o600)
 
     def wait(self) -> None:
         """A moment for a window that is about to close by itself."""
@@ -143,6 +183,8 @@ class Window:
         """Shows the picture turned clockwise by QUARTERS of a full turn."""
         self._tell("set_property", "auto-window-resize", True)      # `measured` may have ended that
         self._tell("set_property", "video-rotate", quarters * 90)
+        self._turned = quarters % 2 == 1
+        self._looks_at = time.monotonic() + LOOKS_EVERY             # it has its new size by then
 
     def keep_still(self, file: Path) -> bool:
         """The picture as it is seen now, without what is written over it, into FILE; whether it is there."""

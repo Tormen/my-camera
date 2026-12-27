@@ -16,6 +16,7 @@ GREEN: Final[Colour] = "3CDC28"
 YELLOW: Final[Colour] = "00D2FF"
 RED: Final[Colour] = "2828FF"
 WHITE: Final[Colour] = "FFFFFF"
+GREY: Final[Colour] = "A0A0A0"       # does nothing now
 MARKED: Final[Colour] = "A05014"     # behind what is chosen
 
 CLOSE: Final = 10                   # degrees from an end: yellow
@@ -66,11 +67,13 @@ class Row:
     does: str
     now: str = ""
     chosen: bool = False        # the one that + and - change
+    active: str = ""            # "": it does something now, else when it does
 
     def written(self) -> str:
         """It in a line, in ASS: the key yellow within the name, the chosen one on a background of its own."""
         before, key, after = plain(self.does).partition(self.key)
-        name = f"{before}{{\\c&H{YELLOW}&}}{key}{{\\c&H{WHITE}&}}{after} {plain(self.now)}"
+        colour = GREY if self.active else WHITE
+        name = f"{{\\c&H{colour}&}}{before}{{\\c&H{YELLOW}&}}{key}{{\\c&H{colour}&}}{after} {plain(self.now)}{{\\c&H{WHITE}&}}"
         # ASS has no background for a part of a line: an outline this wide closes to one
         return f"{{\\3c&H{MARKED}&\\bord7\\c&H{YELLOW}&}}{STEPS}{{\\c&H{WHITE}&}} {name}{{\\3c&H000000&\\bord2}}" if self.chosen else name
 
@@ -130,7 +133,9 @@ def drawn(shown: Shown, wide: int) -> str:
         for n, row in enumerate(shown.keys):
             if row.chosen:
                 found.append(box(left, top + n * LINE - 1, width, LINE, MARKED, "30"))
-            found += [text(left + 120, top + n * LINE, 9, [row.key], YELLOW), text(left + 136, top + n * LINE, 7, [f"{row.does} {row.now}".rstrip()])]
+            does = f"{row.does} (active {row.active})" if row.active else row.does
+            found += [text(left + 80, top + n * LINE, 9, [row.key], GREY if row.active else YELLOW),
+                      text(left + 94, top + n * LINE, 7, [does], GREY if row.active else WHITE)]
     return "\n".join(found)
 
 

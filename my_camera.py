@@ -171,6 +171,7 @@ class Setting:
     usual: float            # what the camera calls its default
     auto: bool | None       # whether the camera sets it itself; None: it never does
     words: tuple[str, ...] = ()     # what each of its values means, from 0 on
+    once: str = ""          # "": the camera takes a value now, else once that is so
 
     def next(self, up: bool) -> float:
         """Its value one press higher, or lower: a 50th of what it takes; a quarter where that spans hundreds, as light does."""
@@ -188,7 +189,7 @@ class Setting:
         return "auto" if self.auto else self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
 
     def __str__(self) -> str:
-        return f"{self.name} {self.now}" + ("" if self.words or self.auto else f" ({number(self.low)} to {number(self.high)})")
+        return f"{self.name} {self.now}" + ("" if self.words or self.auto or self.once else f" ({number(self.low)} to {number(self.high)})")
 
 
 @dataclass(frozen=True)
@@ -1479,7 +1480,8 @@ def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | Non
         OUT.warn(e.text, *e.hints)
         camera, ranges = dataclasses.replace(camera, control=None), {}
     angles = ranges if OUT.verbose and ("pan" in ranges or "tilt" in ranges) else None
-    with ready as rec, tempfile.TemporaryFile("w+", errors="replace") as said, Window(f"{name} -- h: its keys", rec.part(), said) as window:
+    with ready as rec, tempfile.TemporaryFile("w+", errors="replace") as said, Window(
+            f"{name} -- h: its keys", rec.part(), said, site.state() / "windows" / f"{name}.json") as window:
         view = View(camera, window, angles)
 
         def closed() -> bool:
@@ -2282,6 +2284,13 @@ class Run:
         return f"[{self.rc}] {self.out}{self.err}"
 
 
+def stand_in_place(folder: Path) -> object:
+    """Where the stand-in window stands: as the test wrote it into `stands`; None: nowhere, as on a Mac nobody is at."""
+    import live_place
+    file = folder / "stands"
+    return live_place.Place(*json.loads(file.read_text())) if file.exists() else None
+
+
 def flat(text: str) -> str:
     """TEXT on one line, one space between its words: how a line is broken depends on a path's length."""
     return " ".join(text.split())
@@ -2316,7 +2325,9 @@ class World:
     def tool(self, folder: Path) -> None:
         """The launcher of the tool in FOLDER, with this world's site file."""
         self.launcher.write_text(f"import sys\nfrom pathlib import Path\nsys.path[:0] = [{os.fspath(folder)!r}]\n"
-                                 f"import my_camera\nmy_camera._site_conf = Path({os.fspath(self.site)!r})\n"
+                                 f"import live_place, my_camera\nmy_camera._site_conf = Path({os.fspath(self.site)!r})\n"
+                                 f"live_place.place_of = lambda pid: my_camera.stand_in_place(Path({os.fspath(self.folder)!r}))\n"
+                                 "live_place.screens = lambda: [live_place.Screen(0, 0, 1728, 1117, 2), live_place.Screen(1728, 0, 1920, 1080, 1)]\n"
                                  "my_camera.entry(__file__)\n")
 
     def _venv(self) -> None:
@@ -3612,6 +3623,14 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     check("h shows every key, each setting with its own and as it stands: \"without c ...\"", listed and all(
         f"}}{key}\n" in listed and f"}}{what}" in listed for key, what in (("z", "zoom 0 (0 to 100)"), ("f", "focus auto"), ("n", "contrast 50 (0 to 100)"),
                                                                     ("l", "flicker off"), ("m", "make a film"))) and "next setting" not in listed, listed)
+    letters = [line[-1] for line in (listed or "").splitlines() if re.search(r"\}[A-Za-z]$", line)]
+    check("\"please sort keys\": as in the alphabet", letters == list("abdefghiklmnpqrstTuxz"), (letters, listed))
+    grey = "\\c&HA0A0A0&}"
+    check("\"please always show a but then greyed out if inactive (and explain in () behind when its active)\"",
+          f"{grey}auto (active for focus, exposure, white balance)" in (listed or "") and f"{grey}a\n" in (listed or ""), listed)
+    check("\"same for all other inactive keys of course\"", all(f"{grey}{line}" in (listed or "") for line in (
+        "recall a preset (active once s saved one)", "gain 19 (active once exposure is by hand)", "zoom: default (active once changed)")), listed)
+    check("...and only those", (listed or "").count(grey) == 8, ((listed or "").count(grey), listed))
     press("f")
     check("a setting chosen while they are shown: they say what + - a d do to it now", says("}focus: by hand") and "}focus: more, less" in w.over(), w.over())
     press("h")
@@ -3743,6 +3762,55 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     left = [n for n in w.films() if n.endswith(".part.ts")]
     check("...what came is kept and named, and no half .mp4 stays", len(left) == 1 and Path(left[0]).name in flat(err).replace(" ", "")
           and {n for n in w.films() if n.endswith(".mp4")} == there, (err, w.films()))
+
+
+def t_live_window_place(w: World, check: Checks) -> None:
+    """2026-12-27: "can q please remember the position of the camera window and restart it at same position"."""
+    kept = w.state / "windows" / "nimbie.json"
+    def shown(*stands: int, keys: Sequence[str] = ("q",)) -> str:
+        """`live` with its window moved to where it STANDS, then KEYS: what mpv was started with."""
+        for file in ("over", "told_mpv", "calls"):
+            (w.folder / file).unlink(missing_ok=True)
+        p = w.start("live", "nimbie")
+        wait_for(lambda: "elp" in w.over(), 20)
+        if stands:
+            write_atomic(w.folder / "stands", json.dumps(stands), 0o644)
+            wait_for(lambda: kept.exists() and json.loads(kept.read_text())["left"] == stands[1], 10)
+        for key in keys:
+            write_atomic(w.folder / "press", key, 0o644)
+            wait_for(lambda: not (w.folder / "press").exists(), 20)
+            time.sleep(0.8)
+        p.communicate(timeout=60)
+        (w.folder / "stands").unlink(missing_ok=True)
+        return next((line for line in w.calls().splitlines() if line.startswith("mpv ")), "")
+    check("a window never moved opens where the Mac puts it", "--geometry" not in shown(), w.calls())
+    shown(0, 40, 60, 600, 800)
+    check("one that was moved, closed with q, opens there again", "--screen=0 --macos-geometry-calculation=whole --geometry=1200+80+120 "
+          in shown(0, 700, 60, 600, 800, keys=("CLOSE_WIN",)), w.calls())
+    check("...closed with its button too", "--geometry=1200+1400+120 " in shown(1, -30, 60, 600, 800), w.calls())
+    check("...on the second screen, whose points are one pixel, and over its edge", "--screen=1 --macos-geometry-calculation=whole "
+          "--geometry=600+-30+60 " in shown(), w.calls())
+    write_atomic(kept, json.dumps({"screen": 2, "left": 40, "top": 60, "wide": 600, "high": 800}), 0o600)
+    check("a screen that is gone: where the Mac puts it", "--geometry" not in shown(), w.calls())
+    write_atomic(kept, "{", 0o600)
+    check("a file that says nothing is no reason not to open", "--geometry" not in (it := shown()) and it, w.calls())
+    p = w.start("live", "nimbie")
+    wait_for(lambda: "elp" in w.over(), 20)
+    write_atomic(w.folder / "press", "r", 0o644)
+    wait_for(lambda: "otate 180" in w.over(), 20)
+    write_atomic(w.folder / "stands", json.dumps((0, 50, 60, 800, 600)), 0o644)
+    turned = wait_for(lambda: kept.read_text() != "{", 10) and json.loads(kept.read_text())
+    write_atomic(w.folder / "press", "q", 0o644)
+    p.communicate(timeout=60)
+    check("turned with r, it is as wide as the picture is without that", turned and (turned["wide"], turned["high"]) == (600, 800), turned)
+
+
+def t_live_place(w: World, check: Checks) -> None:
+    import live_place
+    there = live_place.screens()
+    check("this Mac's screens: each with a size and its pixels", all(s.wide > 0 and s.high > 0 and s.pixels >= 1 for s in there)
+          and (not there or (there[0].left, there[0].top) == (0, 0)), there)
+    check("a program that shows no window stands nowhere", live_place.place_of(os.getpid()) is None, live_place.place_of(os.getpid()))
 
 
 def t_live_terminal(w: World, check: Checks) -> None:
@@ -4421,7 +4489,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
     t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,

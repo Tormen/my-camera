@@ -22,6 +22,7 @@ from my_camera import Axis, Clock, Err, Pose, Range, Section, Setting
 NEEDS: Final = ("pyusb",)   # macOS offers no command for USB control requests
 
 GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_INFO, GET_DEF, SET_CUR = 0x81, 0x82, 0x83, 0x84, 0x86, 0x87, 0x01
+OBSBOT: Final = "3564:"      # its cameras set the gain with the exposure, and do not say so in GET_INFO (Tiny 3)
 CAN_BE_SET: Final = 0x02    # in GET_INFO's answer
 TIMEOUT_MS: Final = 1000
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
@@ -178,6 +179,8 @@ class Uvc:
                         value = self._zoom_sent[0]              # a Tiny 3 says where it is on its way there
                     auto = ask.get(GET_CUR, kept.auto)[0] != kept.by_hand if kept.auto and ask.can_set(kept.auto) else None
                     found.append(Setting(kept.knob.name, value, low, high, max(1, step), usual, auto, kept.words))
+        if self._usb.startswith(OBSBOT) and any(setting.name == "exposure" and setting.auto for setting in found):
+            return [dataclasses.replace(setting, once="exposure is by hand") if setting.name == "gain" else setting for setting in found]
         return found
 
     def set(self, name: str, value: float | bool) -> None:
