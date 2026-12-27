@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from live_window import HIGH, Window
-from my_camera import OPPOSITE, Axis, Camera, Err, Pose, Range, number
+from my_camera import OPPOSITE, Axis, Camera, Err, Pose, Range, number, turned
 
 Colour = str                        # as ASS writes it: blue, green, red
 GREEN: Final[Colour] = "3CDC28"
@@ -20,7 +20,6 @@ GREY: Final[Colour] = "A0A0A0"       # does nothing now
 MARKED: Final[Colour] = "A05014"     # behind what is chosen
 
 CLOSE: Final = 10                   # degrees from an end: yellow
-EDGES: Final = ("top", "right", "bottom", "left")      # clockwise: a quarter turn moves each to the next
 STRIP: Final = 6                    # lines an edge's strip is wide
 LINE: Final = 26                    # from one line of text to the next
 SMALL: Final = 17                   # the letters of the line that says how all is set, and
@@ -28,11 +27,6 @@ WIDTH: Final = 6.6                  # at most how wide one of them is, taken ove
 STEPS: Final = "+/-"                # the keys that change the chosen one, written before it
 GAP: Final = "  "                  # between two settings there
 EDGE: Final = 5                     # what stays free left and right of them
-
-
-def turned(edge: str, quarters: int) -> str:
-    """Where EDGE of the picture is once that is turned clockwise by QUARTERS; "" stays."""
-    return EDGES[(EDGES.index(edge) + quarters) % 4] if edge else ""
 
 
 def ends(axis: Axis, value: float, can: Range) -> list[tuple[str, str, str, Colour]]:

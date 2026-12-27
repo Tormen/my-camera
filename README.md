@@ -35,8 +35,9 @@ It installs its own zsh completion, too: camera and preset names on Tab.
 usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
        my-camera <camera> ...               the same as live <camera> ...
 
-  list [<camera>]           each camera: there or not, what it can do, where it looks;
-                            one camera: the sizes of its picture, its ranges and presets too
+  list [<camera>]           each camera plugged in: at USB 2 or 3, its picture, where it looks;
+                            -V: those not plugged in too, last. One camera: the sizes of its
+                            picture, what it can do and its presets
   still [<camera>] [<preset>] [<what>=<value>...]
                             one picture: <base>.jpg
   film [<camera>] [<preset>] [<what>=<value>...] [--slow-mo] [--seconds N]
@@ -241,8 +242,9 @@ for `aim`, for a preset so named and by the keys of `live`.
 **Placing a camera, and steering it by hand.** `my-camera -V live` writes the angles into the picture.
 With `pan` and `tilt` in the config every edge has a strip: green, yellow for the last 10 degrees, red
 once the camera is past that end, and beside it how many degrees are left. That is for orientation: it
-stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger angle looks to. That edge
-depends on how the camera stands and on `rotate`: turn it a little and see which way the view goes.
+stops nothing. `pan` and `tilt` hold the range to show, and the edge a larger angle looks to in the picture
+as the config's `rotate` turns it; the key `r` and `rotate=` on the command line take it along. It depends on how
+the camera is put up: turn it a little and see which way the view goes.
 
 **The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
 over the picture. A line at its foot says how all is set now, the key of each yellow; what `+` and `-` change stands on blue, behind `+/-`:
@@ -308,14 +310,19 @@ itself. Its first film asks on that Mac's screen. Turning a camera over USB need
 
 ```
 $ my-camera list
-CAMERA  MODEL          THERE  PICTURE           LOOKS AT
-desk *  obsbot.tiny-3  yes    1080x1920 30 fps  pan 30 tilt 0 zoom 0 focus auto
-nimbie  logitech.0991  no     1600x1200 5 fps   -
+CAMERA  MODEL          USB  PICTURE           LOOKS AT
+desk *  obsbot.tiny-3  2    1080x1920 30 fps  pan 30 tilt 0 zoom 0 focus auto
+
+$ my-camera -V list
+PLUGGED  CAMERA  MODEL          USB  PICTURE           LOOKS AT
+yes      desk *  obsbot.tiny-3  2    1080x1920 30 fps  pan 30 tilt 0 zoom 0 focus auto
+no       nimbie  logitech.0991  -    1600x1200 5 fps   -
 
 $ my-camera list desk
 desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps
   model     obsbot.tiny-3
   slow-mo   1080x1920, 120 fps
+  usb       2, 480 Mbit/s: all this camera can
   sizes     3840x2160@30, 1920x1440@30, 1920x1080@60, 1280x960@30, 1280x720@60, 640x480@30,
     640x360@30
   looks at  pan 30 tilt 0 zoom 0 focus auto
@@ -385,8 +392,8 @@ recording of a real one, a network camera a stand-in on this machine, built from
 - The live picture was striped for a while, and the camera answered one and the same impossible number for all settings of its
   picture: brightness and hue -25880, contrast, saturation and sharpness 39656 (both are the bytes e8 9a). Later both were
   right again. So a setting outside its range is asked for again, and is an error (119) when it stays so.
-- After it was plugged in anew it reached tilt -83 where it had reached -95 before: a preset's tilt holds until the camera is
-  put up differently.
+- A preset's pan and tilt hold for the way the camera is put up: put up anew, looking down was tilt 0 instead of -95, which
+  it could no longer reach (it stopped at -83). Saved anew it was found again to a few millimetres.
 
 ### 2026-12-27 22:14 to 23:42  #FROM:an MX Brio, an OBSBOT Tiny 3, and the MX Brio again, in the same place over a desk by lamp light, filmed while each setting was changed
 

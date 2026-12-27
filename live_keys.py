@@ -19,10 +19,10 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final
 
-from live_view import Row, View, turned
+from live_view import Row, View
 from live_window import ESC, Window
 from my_camera import (LABEL, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
-                       check_aim, check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, with_plugged)
+                       check_aim, check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, turned, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -559,7 +559,7 @@ class Steering:
         angles: tuple[tuple[Axis, float | None], ...] = (("pan", now.pan), ("tilt", now.tilt))
         for axis, value in angles:
             if value is not None and axis in self._ranges:
-                to = self._ranges[axis].to or UPRIGHT[axis]
+                to = self._ranges[axis].to or turned(UPRIGHT[axis], int(self._camera.rotate or 0) // 90)
                 if edge in (to, OPPOSITE[to]):
                     return pose_from({axis: value + (STEP if edge == to else -STEP)})
         return Pose()

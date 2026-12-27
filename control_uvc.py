@@ -9,6 +9,7 @@ from __future__ import annotations
 import array
 import contextlib
 import dataclasses
+import fcntl
 import importlib
 import re
 import struct
@@ -17,7 +18,7 @@ from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, cast
 
-from my_camera import Axis, Clock, Err, Pose, Range, Section, Setting
+from my_camera import Axis, Clock, Err, Plug, Pose, Range, Section, Setting
 
 NEEDS: Final = ("pyusb",)   # macOS offers no command for USB control requests
 
@@ -26,6 +27,7 @@ OBSBOT: Final = "3564:"      # its cameras set the gain with the exposure, and d
 ASKED: Final = 5            # times a setting is asked for before an impossible answer counts
 CAN_BE_SET: Final = 0x02    # in GET_INFO's answer
 TIMEOUT_MS: Final = 1000
+SPEEDS: Final = {1: (1, 1.5), 2: (1, 12), 3: (2, 480), 4: (3, 5000), 5: (3, 10000)}     # libusb's number -> USB, Mbit/s
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
 GETS_GOING: Final = 0.1     # seconds of a push in which nothing moves yet
 LONGEST: Final = 3.0        # seconds, for a camera nothing is known of yet
@@ -37,6 +39,8 @@ LEARN_FROM: Final = 3       # degrees: a push meant to go less says nothing, rea
 class DeviceDescriptor(Protocol):
     idVendor: int
     idProduct: int
+    bcdUSB: int             # the version of USB it is made for
+    speed: int | None       # it runs at now, one of SPEEDS; pyusb adds it
 
 
 class Backend(Protocol):
@@ -162,6 +166,7 @@ class Uvc:
         self._terminal: Terminal | None = None
         self._modes: list[str] = []
         self._ranges: dict[Axis, Range] | None = None
+        self._state, self._plug = section.state, Plug()
         # degrees a second of a push, < 0: it lowers the number, as the pan of a Tiny 3 does; learned
         self._rate: dict[Axis, float] = {"pan": -15, "tilt": 15}
         self._zoom_sent: tuple[float, float] | None = None          # to where, and when
@@ -204,6 +209,12 @@ class Uvc:
         if self._usb.startswith(OBSBOT) and any(setting.name == "exposure" and setting.auto for setting in found):
             return [dataclasses.replace(setting, once="exposure is by hand") if setting.name == "gain" else setting for setting in found]
         return found
+
+    def plug(self) -> Plug:
+        if self._terminal is None:
+            with self._opened():
+                pass
+        return self._plug
 
     def _believed(self, ask: Asker, knob: Knob) -> tuple[float, ...]:
         """How KNOB stands: its value, least, most, step and default. A Tiny 3 that two programs used at once said the
@@ -313,8 +324,23 @@ class Uvc:
         return found
 
     @contextlib.contextmanager
+    def _alone(self) -> Generator[None]:
+        """Other processes of this user's my-camera wait meanwhile: a Tiny 3 asked by two at once mixes its answers up."""
+        if not self._state.is_dir():                            # no picture, no preset: nobody else is at it
+            yield
+            return
+        with (self._state / f"usb-{self._usb.replace(':', '-')}.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    @contextlib.contextmanager
     def _opened(self) -> Generator[Asker]:
-        """The device, open; every failure of USB inside becomes the tool's error."""
+        """The device, open and nobody else's; every failure of USB inside becomes the tool's error."""
+        with self._alone(), self._found() as ask:
+            yield ask
+
+    @contextlib.contextmanager
+    def _found(self) -> Generator[Asker]:
         backend = self._backend()
         if backend is None:
             raise Err("032", f"{self._camera}: pyusb finds no libusb, which turns a camera over USB", 1,
@@ -329,6 +355,10 @@ class Uvc:
                 if self._terminal is None:
                     config = config_descriptor(backend, handle)
                     self._terminal, self._modes = camera_terminal(config) or Terminal(0, 0, 0), modes(config)
+                    about = backend.get_device_descriptor(device)
+                    runs, mbits = SPEEDS.get(about.speed or 0, (0, 0))
+                    # 2.1 is what one made for USB 3 calls itself at USB 2
+                    self._plug = Plug(runs, mbits, more=runs == 2 and about.bcdUSB > 0x0200)
                 yield Asker(backend, handle, self._terminal)
             finally:
                 backend.close_device(handle)
