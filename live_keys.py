@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import concurrent.futures
 import contextlib
 import os
 import re
@@ -20,7 +21,7 @@ from typing import Final
 from live_view import Row, View, turned
 from live_window import ESC, Window
 from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Range, Recording, Setting, check_aim,
-                       check_label, number, pose_from, program, run_tool, save_view, turn)
+                       check_label, number, pose_from, program, run_tool, save_view, turn, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -133,6 +134,9 @@ KEPT: Final[Mapping[str, Kept]] = {
     "white balance": Kept("warmth", "its colours as near as it gets", 0.03, 0.005)}
 
 
+LATE: Final = (0.3, 0.8, 1.5)       # seconds a picture may come late: the first on a Mac at rest, later ones when that was too soon
+
+
 def least(look: Callable[[float], float], now: Setting, wanted: float, near: float) -> tuple[float, float]:
     """The value of NOW's setting where LOOK gives no more than WANTED, or the least, and how far off that is, as a part of
     it: downhill from where it is, by ever smaller steps."""
@@ -182,6 +186,9 @@ class Steering:
         self._chosen = 0                    # of the settings, the one + and - change
         self._quarters = 0                  # the picture is shown turned by
         self._film: Path | None = None      # under way
+        self._offered: list[Camera] = []    # the cameras to choose from, while they are shown
+        self._marked = 0                    # of them
+        self.chosen: Camera | None = None   # the one to be shown in place of this one
 
     def __enter__(self) -> Steering:
         self._keys.__enter__()              # first: a key pressed as soon as it is named counts
@@ -217,7 +224,7 @@ class Steering:
         self._settings = self._camera.control.settings() if self._camera.control else []
         self._view.set(asked="", settings=[
             *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now(), once(setting)) for setting in self._settings),
-            *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
+            *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), *([Row("o", "slow-mo", "on" if self._camera.slow_mo else "off")] if self._camera.other else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
         if self._view.shown.keys:
             self._view.set(keys=self._all_keys())
 
@@ -246,26 +253,72 @@ class Steering:
             elif by_itself := [setting.name for setting in self._settings if setting.auto is not None]:
                 found.append(Row("a", "auto", active=f"for {', '.join(by_itself)}"))
             found.append(Row("d", f"{now.name}: default", active=once(now) or ("" if now.value != now.usual or now.auto is False else "once by hand" if now.auto else "once changed")))
+        if self._camera.other:
+            fps = self._camera.toggled().picture.about().framerate
+            found.append(Row("o", f"slow-mo: {'off' if self._camera.slow_mo else 'on'}, {fps} pictures a second"))
         found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
-                Row("t", "take a picture"), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
+                Row("t", "take a picture"), Row("c", "choose another camera"), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
         return sorted(found, key=lambda row: (row.key.lower(), row.key.isupper()) if row.key.isalpha() else ("", False))
 
     def next(self, ended: Callable[[], bool]) -> bool:
         """Waits a moment for a key and does what it is for; False: it is the one that closes the window. What
         goes wrong is a WARNING: the picture stays."""
-        key = self._keys.pressed(0.1)
+        key = self._keys.pressed(0.1, held=not self._offered)      # there each press of a cursor key counts
         if key == "q":
             return False
         if key:
             self._view.set(said="")
         try:
+            if self._offered:
+                return self._choose(key)
+            if key == "c":
+                self.offer()
             self._picture(key)
+            if self.chosen:
+                return False
             if control := self._camera.control:
                 self._steer(control, key, ended)
         except Err as e:
             OUT.warn(e.text, *e.hints)
             self._view.set(said=e.text)
+        return True
+
+    def offer(self) -> None:
+        """Shows the cameras that are there now, to choose one."""
+        def absent(camera: Camera) -> str | None:
+            return camera.picture.absent()
+        cameras = with_plugged(self._config).cameras
+        with concurrent.futures.ThreadPoolExecutor() as pool:       # one in the network may take its time
+            found = [camera for camera, why in zip(cameras, pool.map(absent, cameras)) if why is None]
+        names = [camera.name for camera in found]
+        if names in ([], [self._camera.name]):
+            self._say("no other camera is there")
+            return
+        self._offered, self._marked = found, names.index(self._camera.name) if self._camera.name in names else 0
+        OUT.say(f"  cameras: {', '.join(f'key {n}: {name}' if n <= 9 else name for n, name in enumerate(names, 1))}")
+        self._show_offered()
+
+    def _show_offered(self) -> None:
+        rows = [Row(f"{n}" if n <= 9 else "", " ".join(filter(None, (camera.name, f"({camera.model})", camera.size(), (fps := camera.picture.about().framerate) and f"{fps} fps"))),
+                    chosen=n == self._marked + 1) for n, camera in enumerate(self._offered, 1)]
+        self._view.set(keys=rows, asked=f"which camera? 1 to {min(9, len(rows))}, or \u2191 \u2193 and Return (later: c)")
+
+    def _choose(self, key: str) -> bool:
+        """What KEY does while the cameras are shown; False: another one is chosen."""
+        if key in ("top", "bottom"):
+            self._marked = (self._marked + (1 if key == "bottom" else -1)) % len(self._offered)
+            self._show_offered()
+            return True
+        if key in ("\r", "\n") or key.isdecimal() and 0 < int(key) <= len(self._offered):
+            its = self._offered[int(key) - 1 if key.isdecimal() else self._marked]
+            if its.name != self._camera.name:
+                self.chosen = its
+                return False
+        elif key not in (ESC, "c"):
+            return True
+        self._offered = []
+        self._view.set(keys=(), asked="")
         return True
 
     def _picture(self, key: str) -> None:
@@ -283,6 +336,8 @@ class Steering:
             self._view.set(quarters=self._quarters)
             self._show_settings()
             self._say(f"for film and still too: rotate = {self._rotate() or ''}".rstrip() + " in the config" if self._quarters else "as the config has it")
+        elif key == "o":
+            self.chosen = self._camera.toggled()
         elif key == "t":
             file = self._rec.beside("jpg")
             if self._window.keep_still(file):
@@ -377,23 +432,30 @@ class Steering:
     def _hold(self, control: Control, now: Setting) -> float:
         """Takes a setting by hand where the camera has it, and gives that value. The camera does not say it, and goes to
         the value it last had by hand: when the picture is not the same there, the one where it is is looked for."""
-        kept = KEPT[now.name]
+        kept, seen, best, off = KEPT[now.name], dict[float, float](), now.value, inf
         self._say(f"{now.name} by hand: looking for the value the camera had it at")
         try:
             with self._window.measured(kept.measure) as measure:
-                def look(value: float) -> float:
-                    """The measure at VALUE, once the picture has come to rest there."""
+                def look(value: float, late: float) -> float:
+                    """The measure at VALUE, once the picture has come to rest there; it may come so LATE after the camera was set."""
                     control.set(now.name, value)
-                    self._view.sleep(0.3)
+                    self._view.sleep(late)
                     was, its, looks = inf, measure(), 1
                     while abs(its - was) > kept.rests * its and looks < 9:
                         self._view.sleep(0.1)
                         was, its, looks = its, measure(), looks + 1
+                    seen[value] = its
                     return its
                 limit = time.monotonic() + 1
                 while (wanted := measure()) == inf and time.monotonic() < limit:
                     self._view.sleep(0.1)
-                best, off = (least if kept.measure == "blur" else same)(look, now, wanted, kept.near)
+                for late in LATE:
+                    def soon(value: float, late: float = late) -> float:
+                        return look(value, late)
+                    best, off = (least if kept.measure == "blur" else same)(soon, now, wanted, kept.near)
+                    thought = seen.get(best, inf)
+                    if off == inf or abs(look(best, LATE[-1]) / thought - 1) <= kept.near:
+                        break                   # else it had judged pictures from before the camera was set: over again, slower
             control.set(now.name, best)
             best = next(setting.value for setting in control.settings() if setting.name == now.name)    # as the camera rounds it
         except BaseException:                   # a Ctrl-C too: later films would be blurred, or dark

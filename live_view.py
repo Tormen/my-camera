@@ -26,7 +26,7 @@ LINE: Final = 26                    # from one line of text to the next
 SMALL: Final = 17                   # the letters of the line that says how all is set, and
 WIDTH: Final = 6.6                  # at most how wide one of them is, taken over a line (measured: 6.5)
 STEPS: Final = "+/-"                # the keys that change the chosen one, written before it
-GAP: Final = "   "                  # between two settings there
+GAP: Final = "  "                  # between two settings there
 EDGE: Final = 5                     # what stays free left and right of them
 
 

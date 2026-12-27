@@ -59,10 +59,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             one camera: its ranges and presets too
   still [<camera>] [<preset>]
                             one picture: <base>.jpg
-  film [<camera>] [<preset>] [--seconds N] [-- <command> [<arg>...]]
+  film [<camera>] [<preset>] [--slow-mo] [--seconds N] [-- <command> [<arg>...]]
                             a film with sound: <base>.mp4 -- N seconds, or as long as
-                            <command> runs on this terminal; one of the two is needed
-  live [<camera>] [<preset>]
+                            <command> runs on this terminal; one of the two is needed.
+                            --slow-mo: as many pictures a second as the camera can, to be
+                            played slowly; the film itself runs, and sounds, as fast as ever
+  live [<camera>] [<preset>] [--slow-mo]
                             its picture in a window, until that is closed (q). Keys, pressed in the
                             window or on this terminal, turn the camera, zoom, change its settings,
                             turn the picture, save presets, film and take pictures: h shows them all.
@@ -78,8 +80,10 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
   --run-tests [FILTER]      the tests
   --version  -h
 
-<camera>: a [camera <name>] section of the config; none: [my-camera] default,
-or the only camera there is. <preset>: its number, or its label.
+<camera>: a [camera <name>] section of the config, or one plugged into USB that has none.
+Each has a short name and <manufacturer>.<model> (or with _), as `list` shows them: reach,
+logitech.reach. None: [my-camera] default, or the only one plugged in. `live` shows which
+there are when several are plugged in. <preset>: its number, or its label.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -100,10 +104,12 @@ default = desk
 
 [camera desk]
 picture   = macos                         # a camera macOS lists (USB, built-in)
+model     =                               # its other name, <manufacturer>.<model>; empty: as found, obsbot.tiny-3
 device    = OBSBOT Tiny 3 StreamCamera    # the first whose name starts so, up to a ':'
 sound     = OBSBOT Tiny 3 Microphone      # empty: no sound
 size      = 1920x1080                     # empty: macOS picks
 framerate = 30
+slow-mo   =                               # its size and rate then: 1920x1080 120; empty: as its model is known for
 rotate    = 90                            # clockwise: 90, 180, 270; empty: as it comes
 control   = uvc                           # turns it over USB; empty: it cannot turn
 usb       = 3564:ff02
@@ -113,6 +119,7 @@ tilt      =                               # larger angle looks to: -80 to 80, ri
 # A network camera; not tried on a real one yet.
 # [camera entrance]
 # picture    = rtsp                       # the stream of a network camera
+# model      = instar.in-8415
 # url        = rtsp://192.0.2.20:554/livestream/11
 # login_file =                            # one line, user:password, chmod 600; empty: logins/entrance
 #                                         # in my-camera's state directory
@@ -208,6 +215,7 @@ class About:
     source: str                         # the device's name, or the address
     size: tuple[int, int] | None        # as the camera sends it, not yet turned; None: it picks
     framerate: str                      # "": it picks
+    model: str = ""                     # <manufacturer>.<model>; "": its module cannot know
 
 
 class Picture(Protocol):
@@ -216,6 +224,13 @@ class Picture(Protocol):
         """Why it is not there, further lines being hints; None: it is there."""
         ...
     def job(self) -> FilmJob: ...
+
+
+class SlowMo(Protocol):
+    """A picture that can be taken faster, too."""
+    def slow_mo(self) -> Picture | None:
+        """It at its fastest; None: this camera has nothing faster."""
+        ...
 
 
 class Control(Protocol):
@@ -249,6 +264,13 @@ class Control(Protocol):
 class PictureModule(Protocol):
     """picture_<kind>.py"""
     def make(self, section: Section) -> Picture: ...
+
+
+class PluggedModule(Protocol):
+    """A picture module that finds cameras by itself."""
+    def plugged(self) -> Mapping[str, Mapping[str, str]]:
+        """What is plugged in now: the name its machine has for each, and the section that would describe it."""
+        ...
 
 
 class ControlModule(Protocol):
@@ -488,6 +510,7 @@ def make_state(site: Site) -> Path:
 # =========================================================================
 
 NAME: Final = re.compile(r"\w[\w.-]*")
+MODEL: Final = re.compile(r"[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9_.-]*")      # <manufacturer>.<model>
 TRANSPOSE: Final[dict[str, tuple[str, ...]]] = {     # [camera] rotate, clockwise -> ffmpeg's arguments
     "": (), "90": ("-vf", "transpose=1"), "180": ("-vf", "hflip,vflip"), "270": ("-vf", "transpose=2")}
 
@@ -541,7 +564,8 @@ class Section:
 
 @dataclass(frozen=True)
 class Camera:
-    name: str
+    name: str                   # the short one
+    model: str                  # the other one it goes by: <manufacturer>.<model>
     rotate: str                 # a key of TRANSPOSE
     kind: str                   # its picture's
     picture: Picture
@@ -549,6 +573,14 @@ class Camera:
     needs: tuple[str, ...]      # the packages its modules import
     presets: Presets
     bounds: Mapping[Axis, Range] = field(default_factory=dict[Axis, Range])     # what `live -V` measures it by
+    other: Picture | None = None    # the one for slow motion, and while SLOW_MO is on the everyday one; None: it has none
+    slow_mo: bool = False
+
+    def toggled(self) -> Camera:
+        """It with slow motion on where that is off, and off where it is on."""
+        if self.other is None:
+            raise Err("099", f"{self.name}: it films no faster than it does", 1, f"slow-mo in [camera {self.name}] says how, where it can")
+        return dataclasses.replace(self, picture=self.other, other=self.picture, slow_mo=not self.slow_mo)
 
     def ranges(self) -> dict[Axis, Range]:
         """What it can do, asked of the camera."""
@@ -573,9 +605,16 @@ class Config:
     cameras: tuple[Camera, ...]
     default: Camera | None      # the one meant when none is named
     films: Path | None          # None: films/ in the state directory
+    state: Path                 # the state directory
+    named: bool = False         # the default is by the config's word
+    plugged: tuple[Camera, ...] = ()    # of each camera plugged in, the first that films with it
+    why: str = ""               # why another one than the config's is the default now
 
     def camera(self, name: str) -> Camera | None:
-        return next((c for c in self.cameras if c.name.lower() == name.lower()), None)
+        """The one with the short NAME, else the first that is of this <manufacturer>.<model>, _ or . between the two."""
+        wanted = name.lower()
+        return next((c for c in self.cameras if c.name.lower() == wanted), None) or next(
+            (c for c in self.cameras if c.model.replace("_", ".") == wanted.replace("_", ".")), None)
 
     def names(self) -> str:
         return f"cameras: {', '.join(c.name for c in self.cameras)}"
@@ -661,12 +700,47 @@ def read_config(files: Sequence[Path], state: Path) -> Config:
     films = Path(own["films"]).expanduser() if own.get("films") else None
     if films and not films.is_absolute():
         raise Err("072", f"[{SCRIPT_NAME}] films = {films}: a whole path, from / or ~", 2)
-    config = Config(tuple(map(str, files)), tuple(found), found[0] if len(found) == 1 else None, films)
+    config = Config(tuple(map(str, files)), tuple(found), found[0] if len(found) == 1 else None, films, state)
     if name := own.get("default", ""):
-        config = dataclasses.replace(config, default=config.camera(name))
+        config = dataclasses.replace(config, default=config.camera(name), named=True)
         if config.default is None:
             raise Err("016", f"[{SCRIPT_NAME}] default = {name}: no such camera", 2, config.names())
     return config
+
+
+def with_plugged(config: Config) -> Config:
+    """CONFIG with what is plugged in now: a camera no section describes is there too, by its own name; and the only one plugged
+    in is the default when the config names none, or one that is unplugged."""
+    cameras, plugged, gone = list(config.cameras), list[Camera](), False
+    for kind in kinds("picture"):
+        module = importlib.import_module(f"picture_{kind}")
+        if not hasattr(module, "plugged"):
+            continue
+        try:
+            there = cast(PluggedModule, module).plugged()
+        except Err:                                     # no such cameras on this machine; one that is asked for says why
+            continue
+        for device, values in there.items():
+            its = next((c for c in cameras if c.kind == kind and device.startswith(c.picture.about().source)), None)
+            if its is None:
+                its = make_camera(Section(new_name(values["model"], cameras), values, config.state))
+                cameras.append(its)
+            plugged.append(its)
+        if config.default and config.default.kind == kind:
+            gone = config.default.picture.absent() is not None
+    config = dataclasses.replace(config, cameras=tuple(cameras), plugged=tuple(plugged))
+    only = plugged[0] if len(plugged) == 1 else None
+    if only in (None, config.default) or config.named and not gone:
+        return config
+    unplugged = f"; {config.default.name}, the usual one, is not there" if config.default and gone else ""
+    return dataclasses.replace(config, default=only, why=f"the only camera plugged in{unplugged}")
+
+
+def new_name(model: str, cameras: Sequence[Camera]) -> str:
+    """The short name of a MODEL no config section names, beside CAMERAS: logitech.mx-brio is mx-brio."""
+    name = model.partition(".")[2]
+    taken = {c.name.lower() for c in cameras}
+    return next(its for n in itertools.count(1) if (its := name if n == 1 else f"{name}-{n}") not in taken)
 
 
 def make_camera(section: Section) -> Camera:
@@ -679,8 +753,13 @@ def make_camera(section: Section) -> Camera:
     needs = tuple(itertools.chain.from_iterable(getattr(m, "NEEDS", ()) for m in (picture, turns)))
     control = turns.make(section) if turns else None
     presets = control.presets() if control else None
-    camera = Camera(section.camera, rotate, section.get("picture"), picture.make(section), control, needs,
-                    presets or OwnPresets(section.state / "presets" / section.camera), bounds_of(section) if control else {})
+    its = picture.make(section)
+    model = section.get("model") or its.about().model or f"{section.get('control') or section.get('picture')}.{section.camera.lower()}"
+    if not MODEL.fullmatch(model):
+        raise section.bad("097", "model", "<manufacturer>.<model>, in small letters: logitech.reach")
+    camera = Camera(section.camera, model, rotate, section.get("picture"), its, control, needs,
+                    presets or OwnPresets(section.state / "presets" / section.camera), bounds_of(section) if control else {},
+                    cast(SlowMo, its).slow_mo() if hasattr(its, "slow_mo") else None)
     if odd := sorted(section.values.keys() - section.asked):
         raise Err("019", f"[camera {section.camera}] {odd[0]}: no such key for this kind of camera", 2,
                   f"it takes {', '.join(sorted(section.asked))}")
@@ -701,16 +780,25 @@ def bounds_of(section: Section) -> dict[Axis, Range]:
 
 def module_of(role: Literal["picture", "control"], section: Section) -> object:
     """The module <ROLE>_<kind>.py of the kind SECTION names for ROLE."""
-    kinds = [file.stem[len(role) + 1:] for file in modules() if file.stem.startswith(f"{role}_")]
     kind = section.get(role)
-    if kind not in kinds:
-        raise section.bad("020", role, f"a kind of {role} there is: {', '.join(kinds)}")
+    if kind not in kinds(role):
+        raise section.bad("020", role, f"a kind of {role} there is: {', '.join(kinds(role))}")
     return importlib.import_module(f"{role}_{kind}")
+
+
+def kinds(role: Literal["picture", "control"]) -> list[str]:
+    """The kinds there are of ROLE: a module each."""
+    return [file.stem[len(role) + 1:] for file in modules() if file.stem.startswith(f"{role}_")]
 
 
 # =========================================================================
 # the tool's own python environment, for the packages a camera's modules import
 # =========================================================================
+
+def needs_of(config: Config) -> tuple[str, ...]:
+    """The packages the modules of CONFIG's cameras import."""
+    return tuple(itertools.chain.from_iterable(c.needs for c in config.cameras))
+
 
 def enter_venv(needs: Sequence[str]) -> None:
     """Runs this command line again inside the tool's own python environment when a camera NEEDS
@@ -1267,18 +1355,21 @@ class Recording:
         said = "" if self._starter.poll() is None else cast(TextIO, self._starter.stderr).read().strip()
         return [*filter(None, (failure_in(self._lines), said)), f"all ffmpeg said: {self.file('log')}"]
 
-    def wait_first_picture(self, meanwhile: Callable[[], object] = lambda: None) -> None:
-        """Waits until a picture is counted: a camera's sound may come seconds before. MEANWHILE is called
-        again and again: an error it raises ends the wait."""
+    def wait_first_picture(self, given_up: Callable[[], bool] = lambda: False) -> bool:
+        """Waits until a picture is counted: a camera's sound may come seconds before. GIVEN_UP is asked again and
+        again: once it is so, or an error it raises, ends the wait. Whether a picture came."""
         name = self._camera.name
         OUT.phase = f"while waiting for {name}'s first picture: none was taken"
         told = False
         while not self._counted.wait(0.1):
-            meanwhile()
+            if given_up():
+                return False
             waited = uptime() - self._asked
             if (rc := self._ended()) is not None:
                 hints = self._evidence()
                 if not self._counted.is_set():          # else it came with the last it said
+                    if given_up():
+                        return False
                     raise Err("040", f"{name}: no picture, ffmpeg ended before the first one [{rc}]", 1, *hints)
             elif waited > FIRST_PICTURE_LIMIT:
                 self._end()
@@ -1296,6 +1387,7 @@ class Recording:
         if not self.exact:
             self._zero = now
         self.began = datetime.datetime.now() - datetime.timedelta(seconds=now - self._zero)
+        return True
 
     def at(self) -> float:
         """Where the film is now, in seconds from its beginning."""
@@ -1464,9 +1556,19 @@ def record(take: Take, site: Site, films: Path | None) -> int:
     return rc
 
 
-def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None) -> int:
+def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None, choose: bool) -> int:
+    """Shows CAMERA's picture in a window, or that of another one chosen there, until it is closed. CHOOSE: which cameras
+    there are lies over the first picture."""
+    chosen = live_one(config, site, camera, preset, to, choose)
+    while chosen:
+        chosen = live_one(with_plugged(config), site, chosen, "", None, False)
+    return 0
+
+
+def live_one(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None, choose: bool) -> Camera | None:
     """Shows CAMERA's picture in a window until that is closed, turning it to PRESET's pose first. Keys pressed in the
-    window, and on a terminal there too, steer the camera and keep pictures. -V: with its angles."""
+    window, and on a terminal there too, steer the camera and keep pictures. -V: with its angles. CHOOSE: the cameras to choose
+    from are shown from the start. Gives the one that was chosen in its place, if any."""
     from live_keys import Steering, terminal
     from live_view import View
     from live_window import Window
@@ -1491,22 +1593,29 @@ def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | Non
             if window.closed():
                 raise window.failure(name)
             return window.closed() == 0
-        rec.wait_first_picture(closed)
+        def left() -> bool:
+            """`closed`, and for a picture that has ended a moment later: a window that is closed ends it."""
+            if rec.ended_at() is not None:
+                window.wait()
+            return closed()
+        if not rec.wait_first_picture(left):
+            return None
         if to and turning:
             turn(camera, turning, to, preset, "its window was closed again", clock=view)
         OUT.say(f"  {name}: live, until its window is closed (q)")
         with Steering(terminal(), config, camera, ranges, view, window, rec) as steering:
+            if choose:
+                steering.offer()
             while True:
                 OUT.phase = f"while {name} was shown live"
-                if ended := rec.ended_at() is not None:         # by a closed window too, gone perhaps a moment later
-                    window.wait()
-                if closed():
-                    return 0
+                ended = rec.ended_at() is not None
+                if left():
+                    return None
                 if ended:
                     rc, why = rec.why_ended()
                     raise Err("076", f"{name}: the live picture ended (ffmpeg [{rc}])", 1, why)
                 if not steering.next(closed):
-                    return 0
+                    return steering.chosen
 
 
 # =========================================================================
@@ -1522,6 +1631,7 @@ class Call:
     verb: str
     words: tuple[str, ...]          # what follows the verb, options aside
     seconds: int = 0                # film: 0, none given
+    slow_mo: bool = False           # film, live
     command: tuple[str, ...] = ()   # film: what follows --
 
 
@@ -1532,6 +1642,8 @@ def pick(config: Config, words: Sequence[str]) -> tuple[Camera, tuple[str, ...]]
     if config.default is None:
         raise Err("047", f"{words[0]}: no camera, and there is no default one whose preset it could be" if words
                   else "which camera?", 2, config.names(), f"[{SCRIPT_NAME}] default names the usual one")
+    if config.why:
+        OUT.note(f"  {config.default.name}: {config.why}")
     return config.default, tuple(words)
 
 
@@ -1582,7 +1694,7 @@ def cmd_list(config: Config, site: Site, call: Call) -> int:
     if one:
         list_one(reports[0], presets_in(reports[0]))
     else:
-        OUT.table([("CAMERA", "THERE", "PICTURE", "CAN", "LOOKS AT"), *(row(config, r) for r in reports)])
+        OUT.table([("CAMERA", "MODEL", "THERE", "PICTURE", "LOOKS AT"), *(row(config, r) for r in reports)])
     for r in reports:
         about = r.camera.picture.about()
         OUT.detail(f"{r.camera.name}: {r.camera.kind}, {about.source}")
@@ -1595,10 +1707,10 @@ def row(config: Config, r: Report) -> tuple[str, ...]:
     """A camera's line in the table; "?": it could not be asked."""
     camera, unknown = r.camera, "?" if r.trouble else "-"
     fps = camera.picture.about().framerate
-    return (camera.name + (" *" if camera is config.default else ""),
+    return (camera.name + (" *" if camera is config.default else ""), camera.model,
             "?" if r.trouble else "no" if r.absent else "yes",
             " ".join(filter(None, (camera.size() or camera.kind, fps and f"{fps} fps"))),
-            " ".join(r.ranges) or unknown, look_text(r.pose, r.ranges) if r.pose else unknown)
+            look_text(r.pose, r.ranges) if r.pose else unknown)
 
 
 def list_one(r: Report, presets: Sequence[Preset] | None) -> None:
@@ -1610,6 +1722,10 @@ def list_one(r: Report, presets: Sequence[Preset] | None) -> None:
     there, *hints = (r.absent or "").split("\n")
     OUT.say(f"{camera.name}: {'not asked' if r.trouble else 'not there' if r.absent else 'there'}, {about.source}, "
             f"{size}" + (f", {about.framerate} fps" if about.framerate else ""))
+    OUT.say(f"  model     {camera.model}")
+    if camera.other:
+        fast = camera.toggled()
+        OUT.say(f"  slow-mo   {fast.size()}, {fast.picture.about().framerate} fps")
     if r.absent:
         OUT.say(f"  why       {there}")
         for hint in hints:
@@ -1635,12 +1751,17 @@ def cmd_take(config: Config, site: Site, call: Call) -> int:
     """`still`, `film` and `live`."""
     if call.verb == "film" and bool(call.seconds) == bool(call.command):
         raise Err("009", "film: how long? --seconds N, or -- <command>" + (", not both" if call.seconds else ""), 2)
+    choose = call.verb == "live" and not call.words and len(config.plugged) > 1
+    if choose and (config.default is None or config.default.picture.absent()):
+        config = dataclasses.replace(config, default=next(iter(config.plugged)))    # some picture for the choice to lie over
     camera, rest = pick(config, call.words)
     if len(rest) > 1:
         raise Err("050", f"{call.verb}: {rest[1]}: one camera and one preset at most", 2, config.names())
     preset, to = preset_named(config, camera, rest[0]) if rest else ("", None)
+    if call.slow_mo:
+        camera = camera.toggled()
     if call.verb == "live":
-        return live(config, site, camera, preset, to)
+        return live(config, site, camera, preset, to, choose)
     return record(Take(camera, preset, to, call.seconds, call.command), site, config.films)
 
 
@@ -1749,7 +1870,9 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
     verb, *rest = typed
     named = config.camera(rest[0]) if config and rest else None
     camera = named or (config.default if config else None)
-    found = [f"{c.name}:camera" for c in config.cameras] if config and not rest else []
+    cameras = config.cameras if config and not rest else ()
+    found = [f"{c.name}:camera {c.model}" for c in cameras] + [f"{model}:camera {', '.join(c.name for c in cameras if c.model == model)}"
+                                                                for model in dict.fromkeys(c.model for c in cameras)]
     if camera and verb != "list" and not rest[1 if named else 0:]:
         found += [f"{preset.label or preset.number}:preset {preset.number} of {camera.name}".replace(":", r"\:", preset.label.count(":"))
                   for preset in soon(camera.presets.all)]
@@ -1759,6 +1882,8 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
                   for axis in TYPED if axis not in used]
     if verb == "film":
         found += ["--seconds:as many seconds", "--:film the command that follows"]
+    if verb in ("film", "live") and camera and camera.other:
+        found.insert(-1 if verb == "film" else len(found), "--slow-mo:as many pictures a second as it can")
     return found
 
 
@@ -1820,7 +1945,7 @@ def show(text: str) -> Callable[[], int]:
 
 def parse(argv: Sequence[str]) -> tuple[Options, Call]:
     """The command line ARGV: options stand before the command or behind it, up to a --."""
-    options, words, seconds = Options(), list[str](), ""
+    options, words, seconds, slow_mo = Options(), list[str](), "", False
     left = collections.deque(argv)
     command: tuple[str, ...] | None = None
 
@@ -1865,6 +1990,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, Call]:
             options.admin = lambda name=value(given, equals): create_config(name)
         elif option == "--run-tests":
             options.admin = lambda what=tuple(left): run_tests(what)
+        elif option == "--slow-mo":
+            slow_mo = True
         elif option == "--seconds":
             seconds = value(given, equals) or "nothing"
         elif option.lstrip("-") in VERBS:
@@ -1880,9 +2007,11 @@ def parse(argv: Sequence[str]) -> tuple[Options, Call]:
         return options, Call("diag", tuple(words[1:]))
     if words[0] != "film" and (seconds or command is not None):
         raise Err("066", f"{words[0]} takes no {'--seconds' if seconds else '--'}: only film does", 2)
+    if slow_mo and words[0] not in ("film", "live"):
+        raise Err("100", f"{words[0]} takes no --slow-mo: only film and live do", 2)
     if seconds and not re.fullmatch(r"0*[1-9]\d*", seconds):
         raise Err("067", f"film: --seconds {seconds}: whole seconds, 1 or more", 2)
-    return options, Call(words[0], tuple(words[1:]), int(seconds or 0), command or ())
+    return options, Call(words[0], tuple(words[1:]), int(seconds or 0), slow_mo=slow_mo, command=command or ())
 
 
 def main(argv: Sequence[str]) -> int:
@@ -1893,7 +2022,9 @@ def main(argv: Sequence[str]) -> int:
     if call.verb == "diag":
         return diag(site, options, call)
     config = read_config(config_files(site, options.config), site.state())
-    enter_venv(tuple(itertools.chain.from_iterable(c.needs for c in config.cameras)))
+    enter_venv(needs_of(config))
+    config = with_plugged(config)           # after that, which begins the run again: macOS is asked once
+    enter_venv(needs_of(config))
     OUT.detail(f"config: {', '.join(config.files)}")
     return {"list": cmd_list, "still": cmd_take, "film": cmd_take, "live": cmd_take, "aim": cmd_aim, "save": cmd_save}[call.verb](
         config, site, call)
@@ -1905,7 +2036,7 @@ def diag(site: Site, options: Options, call: Call) -> int:
         raise Err("068", "diag: there is `diag complete <words>`, which the zsh completion asks", 2)
     config = None
     with contextlib.suppress(Err):
-        config = read_config(config_files(site, options.config), site.state())
+        config = with_plugged(read_config(config_files(site, options.config), site.state()))
     print("".join(f"{line}\n" for line in complete(config, call.words[1:])), end="")
     return 0
 
@@ -2018,7 +2149,7 @@ class StandInUsb:
     a speed further, and a speed's pan goes the other way round, and moves nothing in its first 0.1 s;
     `held`: no speed moves it. `stops_lost`: how many requests to stop turning get no answer. It sets the gain itself while
     the exposure is automatic, and takes the next shorter one of its own exposures, as the Tiny 3 does. `slow`: each request takes so many seconds. `glides`: the zoom gets there at so many a second, as the Tiny 3's does at 30. It ignores the number an axis was last sent (`pan_sent`, `tilt_sent`),
-    wherever it looks by then. NOW: the time it goes by."""
+    wherever it looks by then. `id`: its vendor and product ID in one number, else a Tiny 3's. NOW: the time it goes by."""
 
     def __init__(self, file: Path, now: Callable[[], float] = time.time) -> None:
         self._file, self._time = file, now
@@ -2035,7 +2166,13 @@ class StandInUsb:
     def get_device_descriptor(self, dev: object) -> StandInUsb:
         return self
 
-    idVendor, idProduct = 0x3564, 0xFF02
+    @property
+    def idVendor(self) -> int:
+        return int(self._state().get("id", 0x3564FF02)) >> 16
+
+    @property
+    def idProduct(self) -> int:
+        return int(self._state().get("id", 0x3564FF02)) & 0xFFFF
 
     def open_device(self, dev: object) -> object:
         return self
@@ -2144,6 +2281,18 @@ DEVICES: Final = """\
 [AVFoundation indev @ 0x1] [1] Unknown USB Audio Device  [uid:0x6]
 [in#0 @ 0x2] Error opening input: Input/output error
 """
+TINY_LINE: Final = "OBSBOT Tiny 3 StreamCamera  [uid:0x1200003564ff02]"
+REACH_LINE: Final = "Reach (StreamCam)  [uid:0x230000046d0948] [serial:0]"
+REACH_USB: Final = 0x046D0948
+
+
+def plug(w: World, *cameras: str) -> None:
+    """CAMERAS, as macOS 26 lists what is on USB, are plugged into the Mac of W; built in is its own camera."""
+    lines = ["AVFoundation video devices:", *(f"[{n}] {name}" for n, name in enumerate(("FaceTime HD Camera  [uid:3F45E80A-0176-46F7]", *cameras))),
+             "AVFoundation audio devices:", "[0] OBSBOT Tiny 3 Microphone  [uid:AppleUSBAudioEngine:x]", "[1] Reach (StreamCam)  [uid:AppleUSBAudioEngine:y]"]
+    (w.folder / "devices").write_text("".join(f"[AVFoundation indev @ 0x1] {line}\n" for line in lines))
+
+
 # `open -n -W <app> --args <job>` as macOS does it: the app's executable with the job
 FAKE_OPEN: Final = r"""
 [ "$1 $2 $4" = "-n -W --args" ] || exit 9
@@ -2201,9 +2350,9 @@ done
 """
 # mpv: a picture a line, kept in `shown`; what lies over them in `over`; all it is told in `told_mpv`. Its window is closed
 # once `close` is there, and a line in `press` is a key pressed in it. In the file `how`: blind, it cannot open one;
-# stuck, no TERM ends it; lens, it takes no picture
+# stuck, no TERM ends it; lens, it takes no picture; late=N, its picture shows what the camera was set to N seconds ago
 FAKE_MPV: Final = r"""
-blind= stuck= lens=
+blind= stuck= lens= late=0
 . "$S/how"
 if [ "$blind" ]; then
 	echo "Failed initializing any suitable GPU context!" >&2
@@ -2211,8 +2360,15 @@ if [ "$blind" ]; then
 fi
 if [ "$stuck" ]; then trap '' INT TERM; fi
 exec "$PYTHON" -I -S -c '
-import json, os, re, select, socket, sys
-S, lens, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+import json, os, re, select, socket, sys, time
+S, lens, late, argv = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
+been = []
+def look():
+    with open(f"{S}/home/usb.json") as file: text = file.read()
+    if text and (not been or been[-1][1] != text): been.append((time.monotonic(), text))
+def camera():
+    look()
+    return json.loads([text for at, text in been if at <= time.monotonic() - late or text is been[0][1]][-1])
 its = socket.socket(fileno=int(next(re.search("fd://([0-9]+)", a)[1] for a in argv if a.startswith("--input-ipc-client"))))
 rest = [b"", b""]
 bound = {}
@@ -2223,7 +2379,7 @@ def put(name, text):
     os.replace(f"{S}/{name}.new", f"{S}/{name}")
 def blur():
     # as a Tiny 3 over a desk was measured: sharp with its lens at 26, or wherever its autofocus has it
-    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    usb = camera()
     return 4.1 if usb.get("8", 1) else 4.1 + abs(usb.get("6", 100) - 26) * 0.33
 def among(value, *seen):
     # as a Tiny 3 over a desk was measured, 2026-12-27: what came at the value next below and above
@@ -2231,10 +2387,10 @@ def among(value, *seen):
         if value <= high: return less + (more - less) * max(0, value - low) / (high - low)
     return seen[-1][1]
 def light():
-    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    usb = camera()
     return 115 if usb.get("2", 2) != 1 else among(usb.get("4", 330), (10, 68), (16, 86), (20, 98), (25, 109), (31, 121), (50, 147), (63, 159), (100, 180), (125, 188), (200, 201), (330, 210))
 def warmth():
-    with open(f"{S}/home/usb.json") as file: usb = json.load(file)
+    usb = camera()
     return 12 if usb.get("picture 11", 1) else among(usb.get("picture 10", 5000), (2000, -48), (3000, -14), (4000, 20), (4500, 28), (5000, 35), (7000, 47), (10000, 58))
 def do(told):
     c, data = told["command"], None
@@ -2247,6 +2403,7 @@ def do(told):
     elif c == ["get_property", "vf-metadata/measured"]: data = {"lavfi.blur": f"{blur()}", "lavfi.signalstats.YAVG": f"{light()}", "lavfi.signalstats.UAVG": "121", "lavfi.signalstats.VAVG": f"{121 + warmth()}"}
     say(request_id=told.get("request_id", 0), data=data, error="error running command" if lens and ("screenshot-to-file" in c or "stream-record" in c) else "success")
 while not os.path.exists(f"{S}/close"):
+    look()
     for i, fd in enumerate((0, its.fileno())):
         if select.select([fd], [], [], 0.02)[0]:
             more = os.read(fd, 65536)
@@ -2261,7 +2418,7 @@ while not os.path.exists(f"{S}/close"):
         for key in keys:
             if bound.get(key, "").endswith(f"script-message key {key}"): say(event="client-message", args=["key", key])
             elif bound.get(key) == "quit": sys.exit(0)
-' "$S" "$lens" "$@"
+' "$S" "$lens" "$late" "$@"
 """
 NIMBIE: Final = """
 [camera nimbie]
@@ -2451,15 +2608,15 @@ def t_config_layers(w: World, check: Checks) -> None:
     r = w.run("list", "-V")
     names = re.findall(r"(?m)^(\w+) .*(?:yes|no) ", r.out)
     check("the common file's cameras and this Mac's own are all there", names == ["desk", "hall", "nimbie"], r.all())
-    check.has("a key of this Mac's own wins, the others stay", "desk yes 1920x1080 30 fps pan tilt zoom focus", r.out)
-    check.has("...the default too", "nimbie * yes", r.out)
+    check.has("a key of this Mac's own wins, the others stay", "desk obsbot.tiny-3 yes 1920x1080 30 fps", r.out)
+    check.has("...the default too", "nimbie * logitech.0991 yes", r.out)
     check.has("-V names both, in the order they are read", f"config: {w.farm}/my-camera.conf.GLOBAL, {w.conf}", r.out)
     (w.farm / "my-camera.conf.GLOBAL").unlink()
     (w.folder / "global").mkdir()
     (w.folder / "global" / "c").write_text(DEFAULT_CONFIG)
     w.conf.rename(w.farm / "my-camera")
     w.conf.symlink_to(w.folder / "global" / "c")
-    check.has("under the plain name, the file a link finds in the common tree is the common one", "nimbie * yes",
+    check.has("under the plain name, the file a link finds in the common tree is the common one", "nimbie * logitech.0991 yes",
               w.run("list").out)
 
 
@@ -2470,11 +2627,11 @@ def t_config_search(w: World, check: Checks) -> None:
         file.write_text(one.format(name))
     check.has("the site's directory comes before HOME", "desk *", w.run("list").out)
     w.conf.unlink()
-    check.has("...then HOME's", "home * yes", w.run("list").out)
+    check.has("...then HOME's", "home * apple.facetime yes", w.run("list").out)
     (w.home / ".my-camera.conf.GLOBAL").write_text(one.format("never"))
     check("a .GLOBAL is read in the site's directory only", "never" not in w.run("list").out)
-    check.has("--config goes before the search", "named * yes", w.run("list", f"--config={named}").out)
-    check.has("$MY_CAMERA_CONFIG before all", "env * yes",
+    check.has("--config goes before the search", "named * apple.facetime yes", w.run("list", f"--config={named}").out)
+    check.has("$MY_CAMERA_CONFIG before all", "env * apple.facetime yes",
               w.run("--config", os.fspath(named), "list", MY_CAMERA_CONFIG=os.fspath(by_env)).out)
     check.has("a named file that is not there is an error", "ERROR 008 [2]: --config: there is no /none",
               w.run("--config", "/none", "list").err)
@@ -2747,7 +2904,7 @@ def t_uvc_errors(w: World, check: Checks) -> None:
     check.has("one that does not answer", "[1] ERROR 034 [1]: desk: USB device 3564:ff02 does not answer: [Errno 60] "
               "Operation timed out - unplugged, or held by another program?", r.all())
     r = w.run("list")
-    check.has("...is in the list all the same", "desk * ? 1080x1920 30 fps ? ?", r.out)
+    check.has("...is in the list all the same", "desk * obsbot.tiny-3 ? 1080x1920 30 fps ?", r.out)
     check.has("...the reason after it", "WARNING: desk: USB device 3564:ff02 does not answer", r.err)
     check("...and the list is done", r.rc == 0, r.rc)
     backend = w.home / ".python.venv" / SCRIPT_NAME / "lib"
@@ -2856,7 +3013,7 @@ def t_new_kind(w: World, check: Checks) -> None:
     w.tool(folder)
     w.conf.write_text("[camera entrance]\npicture = new\ncontrol = new\nlogin = me:s/cret\n")
     r = w.run("list")
-    check.has("a file beside the others is a new kind of camera", "entrance * yes new pan tilt pan 20 % tilt 50 %", r.all())
+    check.has("a file beside the others is a new kind of camera", "entrance * new.entrance yes new pan 20 % tilt 50 %", r.all())
     r = w.run("film", "--", "sh", "-c", "exit 0")
     check("...which films", r.rc == 0, r.all())
     check.has("...by no app", "ran from about +", r.out)
@@ -2955,7 +3112,7 @@ class StandInstar:
 def t_instar(w: World, check: Checks) -> None:
     camera = StandInstar(w, speed=60)
     r = w.run("list")
-    check.has("an INSTAR says where it looks, in percent, and at which of its presets", "entrance * yes rtsp pan tilt "
+    check.has("an INSTAR says where it looks, in percent, and at which of its presets", "entrance * instar.entrance yes rtsp "
               "pan 20 % tilt 50 % (preset 1)", r.all())
     r = w.run("list", "entrance")
     check.has("its presets are the camera's, by the names its own page gives them", "can pan 0 to 100 %, tilt 0 to 100 % "
@@ -3049,7 +3206,7 @@ def t_instar_is_not_there(w: World, check: Checks) -> None:
     camera.close()
     r = w.run("list", "entrance")
     check.has("switched off, it is not there", f"entrance: not there, rtsp://127.0.0.1:{camera.port}/livestream/11, its own size "
-              f"why 127.0.0.1:{camera.port} does not answer: Connection refused", r.all())
+              f"model instar.entrance why 127.0.0.1:{camera.port} does not answer: Connection refused", r.all())
     check("...which is no failure", r.rc == 0 and r.err == "", r.all())
 
 
@@ -3322,18 +3479,18 @@ def t_film_real_ffmpeg(w: World, check: Checks) -> None:
     found = real_ffmpeg(w)
     if found is None:
         return check("skipped: there is no ffmpeg", True)
-    r = w.run("still")
+    r = w.run("still", "x")
     jpg = next((w.state / "films").rglob("*.jpg"), None)
     check("the real ffmpeg takes a still, turned", r.rc == 0 and re.search(r"jpg \(\d+ KB, 48x64, ffmpeg \[255\]\)", flat(r.out)),
           r.all())
     check("...a whole one", jpg and jpg.read_bytes()[:2] == b"\xff\xd8" and jpg.read_bytes()[-2:] == b"\xff\xd9")
-    r = w.run("film", "--seconds", "1")
+    r = w.run("film", "x", "--seconds", "1")
     check("...and films", r.rc == 0 and re.search(r"mp4 \(\d+ KB, 48x64, ffmpeg \[255\]\)", flat(r.out)), r.all())
     mp4 = next((w.state / "films").rglob("*.mp4"), None)
     check("...into a finished file, in one piece", mp4 and b"moov" in mp4.read_bytes() and b"moof" not in top_boxes(mp4),
           mp4 and top_boxes(mp4))
     # 2026-12-23, a film of 2 h 40 min over the DVD robot: "moov atom not found" for as long as it ran
-    p = w.start("film", "--seconds", "8")
+    p = w.start("film", "x", "--seconds", "8")
     now, picture = w.folder / "now.mp4", w.folder / "now.jpg"
 
     def seen() -> bool:
@@ -3394,6 +3551,14 @@ def t_live_fails(w: World, check: Checks) -> None:
     _, err = p.communicate(timeout=60)
     check("a camera that cannot be turned just now is shown all the same, and that is said once", came and p.returncode == 0
           and flat(err).count("WARNING: desk: no USB device 3564:ff02") == 1, (p.returncode, err))
+    (w.folder / "close").unlink()
+    w.how("lag=5")                                          # 2026-12-27: another camera chosen, and closed at once
+    (w.folder / "told_mpv").unlink()
+    p = w.start("live", "nimbie")
+    came = wait_for(lambda: (w.folder / "told_mpv").exists(), 20)
+    (w.folder / "close").touch()
+    out, err = p.communicate(timeout=60)
+    check("a window closed before the first picture came is closed, that is all", came and p.returncode == 0 and err == "", (p.returncode, out, err))
     (w.folder / "close").unlink()
     w.how("dies=5")
     r = w.run("live", "nimbie")
@@ -3609,6 +3774,13 @@ def t_live_keys(w: World, check: Checks) -> None:
     check("a key pressed as soon as the keys are named counts", came and (end := t.ended(20)) == "ended [0] as it was", t.seen())
 
 
+def ends_films(w: World) -> None:
+    """The stand-in ffmpeg makes the .mp4 of a film kept in the window, too."""
+    w.program("ffmpeg.real", 'for a; do :; done\necho "$*" >> "$S/calls"\ncp "$S/shown" "$a"\n')
+    fake = (w.bin / "ffmpeg").read_text()
+    write_atomic(w.bin / "ffmpeg", fake.replace("\ncase ", '\ncase " $* " in *" -display_rotation:v:0 "*) exec "$(dirname "$0")/ffmpeg.real" "$@" ;; esac\ncase ', 1), 0o755)
+
+
 def t_live_window_keys(w: World, check: Checks) -> None:
     """2026-12-26: "I need keys in the preview to control the camera please "h" shows all available keys. Can the keys also
     work when the preview window is active ?", "a key to change portrait + landscape mode", "keys for all that the osbot
@@ -3631,7 +3803,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         return wait_for(lambda: words in line(), 20)
     check("how all is set stands there from the start, whatever is chosen, and how to see the keys", stands(
         "+/- zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
-        "flicker off \u2190\u2191\u2193\u2192 move rotate 90 Text off help"), line())
+        "flicker off \u2190\u2191\u2193\u2192 move slow-mo off rotate 90 Text off help"), line())
     check("without -V no angles lie over it", "to go" not in w.over(), w.over())
     check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
     press("h")
@@ -3640,7 +3812,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         f"}}{key}\n" in listed and f"}}{what}" in listed for key, what in (("z", "zoom 0 (0 to 100)"), ("f", "focus auto"), ("n", "contrast 50 (0 to 100)"),
                                                                     ("l", "flicker off"), ("m", "make a film"))) and "next setting" not in listed, listed)
     letters = [line[-1] for line in (listed or "").splitlines() if re.search(r"\}[A-Za-z]$", line)]
-    check("\"please sort keys\": as in the alphabet", letters == list("abdefghiklmnpqrstTuxz"), (letters, listed))
+    check("\"please sort keys\": as in the alphabet", letters == list("abcdefghiklmnopqrstTuxz"), (letters, listed))
     grey = "\\c&HA0A0A0&}"
     check("\"please always show a but then greyed out if inactive (and explain in () behind when its active)\"",
           f"{grey}auto (active for focus, exposure, white balance)" in (listed or "") and f"{grey}a\n" in (listed or ""), listed)
@@ -3724,9 +3896,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     check("...the cursor keys go with what is seen: what was right is now below", wait_for(lambda: w.looks()["pan"] > before + 0.5, 20), w.looks())
     press("t")
     check("t keeps a picture", says("picture kept: ") and w.film("jpg") == "a picture", w.films())
-    w.program("ffmpeg.real", 'for a; do :; done\necho "$*" >> "$S/calls"\ncp "$S/shown" "$a"\n')
-    fake = (w.bin / "ffmpeg").read_text()
-    write_atomic(w.bin / "ffmpeg", fake.replace("\ncase ", '\ncase " $* " in *" -display_rotation:v:0 "*) exec "$(dirname "$0")/ffmpeg.real" "$@" ;; esac\ncase ', 1), 0o755)
+    ends_films(w)
     press("m")
     check("m films, which is seen", says("filming") and wait_for(lambda: any(n.endswith(".part.ts") and (w.film("part.ts") or 1) for n in w.films()), 20), w.films())
     press("m")
@@ -3867,7 +4037,7 @@ def t_live_real_ffmpeg(w: World, check: Checks) -> None:
         return check("skipped: there is no ffmpeg", True)
     # in mpv's place an ffmpeg that takes 10 pictures out of the pipe, and ends as a closed window does
     w.program("mpv", f'exec {found}/ffmpeg -v error -f mpegts -i pipe:0 -frames:v 10 "$S/%d.png"\n')
-    r = w.run("live")
+    r = w.run("live", "x")
     check("what the real ffmpeg sends can be shown", r.rc == 0 and (w.folder / "10.png").is_file(), r.all())
     png = (w.folder / "10.png").read_bytes() if r.rc == 0 else b""
     check("...turned", struct.unpack(">II", png[16:24] or bytes(8)) == (48, 64), png[:24])
@@ -3878,7 +4048,7 @@ def t_live_real_ffmpeg(w: World, check: Checks) -> None:
     picture = w.folder / "tool" / "picture_test.py"
     picture.write_text(picture.read_text().replace("testsrc=s=64x48:r=5", "testsrc=s=1920x1440:r=30"))
     w.program("mpv", f'exec {mpv} --vo=null "$@"\n')
-    t = Terminal(w, "live")
+    t = Terminal(w, "live", "x")
     came = t.shows("h shows them all")
     t.type("m")
     came = came and t.shows("filming until m is pressed again")
@@ -4037,9 +4207,9 @@ def t_list(w: World, check: Checks) -> None:
     unplug_nimbie(w)
     r = w.run("list")
     check("list, as the README has it", [flat(line) for line in r.out.splitlines()] == [
-        "CAMERA THERE PICTURE CAN LOOKS AT",
-        "desk * yes 1080x1920 30 fps pan tilt zoom focus pan 30 tilt 0 zoom 0 focus auto",
-        "nimbie no 1600x1200 5 fps - -"] and r.rc == 0 and r.err == "", r.all())
+        "CAMERA MODEL THERE PICTURE LOOKS AT",
+        "desk * obsbot.tiny-3 yes 1080x1920 30 fps pan 30 tilt 0 zoom 0 focus auto",
+        "nimbie logitech.0991 no 1600x1200 5 fps -"] and r.rc == 0 and r.err == "", r.all())
     starts = {tuple(m.start() for m in re.finditer(r"(?<=  )\S", line)) for line in r.out.splitlines()[:2]}
     check("...its columns stand below each other", len(starts) == 1, r.out)
     check("...it made nothing", not w.state.exists())
@@ -4048,13 +4218,15 @@ def t_list(w: World, check: Checks) -> None:
     r = w.run("list", "DESK")
     check("list <camera>, as the README has it", r.out.splitlines() == [
         "desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps",
+        "  model     obsbot.tiny-3",
+        "  slow-mo   1080x1920, 120 fps",
         "  looks at  pan 30 tilt 0 zoom 0 focus auto",
         "  can       pan -130 to 130, tilt -90 to 90, zoom 0 to 100, focus 0 to 100 or auto",
         "  presets   1 hopper: pan 30 tilt -10 zoom 0 focus auto",
         "            2: pan 5.5"], r.all())
     r = w.run("list", "nimbie")
     check("one that is not there: why; nothing turns it, so `save` is not advised, which refuses it", flat(r.out) == "nimbie: "
-          'not there, USB Camera VID, 1600x1200, 5 fps why no camera whose name starts with "USB Camera VID" macOS lists: '
+          'not there, USB Camera VID, 1600x1200, 5 fps model logitech.0991 why no camera whose name starts with "USB Camera VID" macOS lists: '
           "FaceTime HD Camera, OBSBOT Tiny 3 StreamCamera plugged in? -- else name it in [camera nimbie] device", r.out)
     w.conf.write_text(DEFAULT_CONFIG.replace("desk", "bare"))
     check.has("one without presets: how to make one", "or auto presets none: my-camera save bare <preset> keeps where it looks",
@@ -4062,7 +4234,169 @@ def t_list(w: World, check: Checks) -> None:
     w.usb_is(usb_state(no_controls=1))
     r = w.run("list", "bare")
     check("one that lets nothing be set, and is not told to save that", r.out.endswith("  can       not turn, zoom or focus\n"), r.out)
+    w.usb_is(usb_state())
+    w.conf.write_text(DEFAULT_CONFIG + "[camera door]\npicture = rtsp\nurl = rtsp://192.0.2.20/x\nmodel = instar.in-8415\n[camera slow]\npicture = macos\ndevice = OBSBOT Tiny 3\n")
+    asked = {name: w.run("still", name) for name in ("obsbot.tiny-3", "OBSBOT_tiny-3")}
+    check("each camera goes by <manufacturer>.<model> too, or <manufacturer>_<model>; of two, the first in the config", all(
+        r.rc == 0 and "-desk" in flat(r.out).replace(" ", "") for r in asked.values()), {name: r.all() for name, r in asked.items()})
+    check("a network camera's model is the config's", "door:camera instar.in-8415" in w.run("diag", "complete", "live").out, w.run("diag", "complete", "live").all())
+    w.conf.write_text(DEFAULT_CONFIG.replace("model     =  ", "model     = Tiny"))
+    check.has("...one that is none", "ERROR 097 [2]: [camera desk] model = Tiny: it takes <manufacturer>.<model>, in small letters", w.run("list").all())
+    w.conf.write_text(DEFAULT_CONFIG.replace("desk", "bare"))
     check.has("an unknown camera", "ERROR 049 [2]: list: x: no camera - cameras: bare", w.run("list", "x").all())
+
+
+def t_plugged(w: World, check: Checks) -> None:
+    """2026-12-27: "please add a new camera model: logitech reach ! it is plugged. please have my-camera if only one camera is
+    plugged automatically chose this", and "ALSO add logitech MX Brio"."""
+    plug(w, TINY_LINE, REACH_LINE)
+    w.usb_is(usb_state(id=REACH_USB))
+    def listed() -> list[str]:
+        return [flat(line) for line in w.run("list").out.splitlines()[1:]]
+    check("one the config does not have is there by its own name, and can be set; with two the config's default stays", [line.split(" pan ")[0] for line in listed()] == [
+        "desk * obsbot.tiny-3 ? 1080x1920 30 fps ?", "nimbie logitech.0991 no 1600x1200 5 fps -", "reach logitech.reach yes 1920x1080 30 fps"], listed())
+    r = w.run("still", "reach")
+    check("...a picture of it is taken, with its own microphone", r.rc == 0 and "-reach.jpg" in flat(r.out).replace(" ", "")
+          and "-i Reach (StreamCam):Reach (StreamCam)" in w.calls(), (r.all(), w.calls()))
+    check("...by <manufacturer>.<model> too: \"always have MANUFACTURER_MODEL or MANUFACTURER.MODEL selector\"", all(
+        "-reach" in flat(w.run("still", name).out).replace(" ", "") for name in ("logitech.reach", "logitech_reach")), w.films())
+    plug(w, REACH_LINE)
+    r = w.run("still")
+    check("the only one plugged in is taken, and it is said why", r.rc == 0 and "reach: the only camera plugged in; desk, the usual one, is not there" in flat(r.err)
+          and "-reach.jpg" in r.out.replace("\n", "").replace(" ", ""), r.all())
+    check("...list marks it", any(line.startswith("reach * logitech.reach yes") for line in listed()), listed())
+    w.conf.write_text(DEFAULT_CONFIG.replace("default = desk", "default = mac") + "[camera mac]\npicture = macos\ndevice = FaceTime\n")
+    r = w.run("still")
+    check("the default the config names is taken while it is there", r.rc == 0 and "-mac.jpg" in r.out.replace("\n", "").replace(" ", "") and r.err == "", r.all())
+    w.conf.write_text("[camera mac]\npicture = macos\ndevice = FaceTime\n")
+    r = w.run("still")
+    check("one that is only the first there is no such word", "reach: the only camera plugged in" in flat(r.err) and "is not there" not in r.err, r.all())
+    plug(w, TINY_LINE)
+    w.usb_is(usb_state())
+    w.conf.write_text(DEFAULT_CONFIG)
+    r = w.run("still")
+    check("the default as the only one: nothing to say", r.rc == 0 and r.err == "" and "-desk.jpg" in r.out.replace("\n", "").replace(" ", ""), r.all())
+    plug(w, "MX Brio  [uid:0x230000046d0944]", "Studio Display Camera  [uid:0x1000005ac1112]", "Reach (StreamCam)  [uid:0x240000046d0948]", "Desk Cam (2)  [uid:0x25000012340001]")
+    check("an MX Brio in 4K, one not known here as macOS has it; Apple's own is no camera plugged in", [line.split(" ? ")[0] for line in listed()[1:]] == [
+        "mx-brio logitech.mx-brio", "reach logitech.reach", "desk-cam 1234.desk-cam"] and "logitech.mx-brio ? 3840x2160 30 fps" in "\n".join(listed()) and "desk-cam ? macos 30 fps" in "\n".join(listed()), listed())
+    w.conf.write_text(DEFAULT_CONFIG + "[camera reach]\npicture = macos\ndevice = Other\n")
+    check("a name the config has for another one is not taken twice", any(line.startswith("reach-2 ") for line in listed()), listed())
+    r = w.run("diag", "complete", "live")
+    check("Tab offers both names", {"mx-brio:camera logitech.mx-brio", "logitech.mx-brio:camera mx-brio"} <= set(r.out.splitlines()), r.out)
+    w.conf.write_text(DEFAULT_CONFIG)
+    plug(w, TINY_LINE.replace("OBSBOT", "Obsbot"))
+    check("a second name of its own is short: the model", any(line.startswith("tiny-3 * obsbot.tiny-3 ") for line in listed()), listed())
+
+
+def t_live_late(w: World, check: Checks) -> None:
+    """2026-12-27, a Reach on a busy Mac: "when I turn off auto there is a whitebalance value selected which is much warmer... bug
+    ??" -- a picture that came late was taken for the one at the new value: 4961 was said to match, which was 6100."""
+    w.how("late=0.7")
+    p = w.start("live", "desk")
+    def seen(words: str) -> bool:
+        return wait_for(lambda: words in w.over(), 30)
+    ready = seen("\\fs17")
+    write_atomic(w.folder / "press", "b a", 0o644)
+    done = seen("its colours as near as it gets")
+    its = w.looks()
+    check("the colours stay when the white balance is taken by hand, however late the picture comes",
+          ready and done and its.get("picture 11") == 0 and abs(its.get("picture 10", 0) - 3750) <= 200, (its, w.over()))
+    wait_for(lambda: not (w.folder / "press").exists(), 20)
+    write_atomic(w.folder / "press", "q", 0o644)
+    p.communicate(timeout=60)
+
+
+def t_slow_mo(w: World, check: Checks) -> None:
+    """2026-12-27: "it is confusing that the slow-mo mode is a new camera, it should rather be a setting you can toggle"."""
+    plug(w, TINY_LINE, REACH_LINE)
+    ends_films(w)
+    def says(words: str) -> bool:
+        return wait_for(lambda: words in re.sub(r"\{[^}]*\}", "", w.over()), 20)
+    def press(key: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", key, 0o644)
+    r = w.run("film", "desk", "--slow-mo", "--seconds", "1")
+    check("--slow-mo films as fast as the model can", r.rc == 0 and "-framerate 120 -video_size 1920x1080" in w.calls(), (r.all(), w.calls()))
+    (w.folder / "calls").unlink()
+    r = w.run("film", "--seconds", "1", "reach", "--slow-mo")
+    check("...a Reach without its own microphone, which gives noise then", r.rc == 0 and "-framerate 60 -video_size 1920x1080" in w.calls()
+          and "-i Reach (StreamCam):none" in w.calls(), (r.all(), w.calls()))
+    w.conf.write_text(DEFAULT_CONFIG.replace("slow-mo   =              ", "slow-mo   = 1280x720 240") + "[camera mac]\npicture = macos\ndevice = FaceTime\n")
+    check.has("the config's size and rate go before; list says them", "slow-mo   720x1280, 240 fps", w.run("list", "desk").out)
+    check.has("one that has nothing faster says so", "ERROR 099 [1]: mac: it films no faster than it does", w.run("film", "mac", "--slow-mo", "--seconds", "1").err)
+    check.has("...and what takes no slow motion", "ERROR 100 [2]: still takes no --slow-mo", w.run("still", "--slow-mo").err)
+    w.conf.write_text(DEFAULT_CONFIG.replace("slow-mo   =              ", "slow-mo   = 120        "))
+    check.has("a value that is none", "ERROR 098 [2]: [camera desk] slow-mo = 120: it takes WIDTHxHEIGHT and pictures a second", w.run("list").err)
+    w.conf.write_text(DEFAULT_CONFIG)
+    (w.folder / "calls").unlink()
+    p = w.start("live", "desk")
+    check("live says how it is set", says("slow-mo off"), w.over())
+    press("o")
+    check("o shows the same camera with it on", says("slow-mo on") and wait_for(lambda: w.calls().count("-framerate 120") == 1, 20), (w.over(), w.calls()))
+    press("o")
+    check("...and off again", says("slow-mo off") and wait_for(lambda: w.calls().count("-framerate 30") == 2, 20), (w.over(), w.calls()))
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("...and nothing went wrong", p.returncode == 0 and "WARNING" not in err and "ERROR" not in err, (out, err))
+
+
+def t_live_choose(w: World, check: Checks) -> None:
+    """2026-12-27: "Else have the VIEWER also be able to list models and select with 1-9 and with cursor + Enter please on screen"."""
+    plug(w, TINY_LINE, REACH_LINE)
+    ends_films(w)
+    def press(*keys: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", " ".join(keys), 0o644)
+    def says(words: str) -> bool:
+        return wait_for(lambda: words in w.over(), 20)
+    def titles() -> list[str]:
+        return re.findall(r"--title=(\S+)", w.calls())
+    def marked() -> str:
+        """The line that stands on the background of the chosen one."""
+        found = re.search(rf"pos\([\d.]+,([\d.]+)\)[^\n]*c&H{'A05014'}&", w.over())
+        at = float(found[1]) + 1 if found else -1
+        return " ".join(re.findall(rf"pos\([\d.]+,{at:g}\)[^}}]*\}}([^\n]*)", w.over()))
+    p = w.start("live")
+    check("two are plugged in and none is named: they stand over the picture of the usual one, which is marked", says("which camera? 1 to 2, or ")
+          and marked() == "1 desk (obsbot.tiny-3) 1080x1920 30 fps" and "}reach (logitech.reach) 1920x1080 30 fps" in w.over() and titles() == ["desk"], (marked(), w.over()))
+    press("DOWN")
+    check("a cursor key marks the next one", wait_for(lambda: marked().startswith("2 reach"), 20), w.over())
+    press("DOWN", "DOWN", "UP", "DOWN")
+    check("...round and round, each press counts", wait_for(lambda: not (w.folder / "press").exists(), 20) and wait_for(lambda: marked().startswith("2 reach"), 20), w.over())
+    w.usb_is(usb_state(id=REACH_USB))
+    (w.folder / "over").unlink()
+    press("ENTER")
+    check("Return shows it in place of the first", wait_for(lambda: titles() == ["desk", "reach"], 30) and says("\\fs17"), (titles(), w.over()))
+    check("...and asks no more", "which camera?" not in w.over(), w.over())
+    press("c")
+    check("c shows them again, with this one marked", says("which camera?") and marked().startswith("2 reach"), w.over())
+    press("ESC")
+    check("Esc stays with it", wait_for(lambda: "which camera?" not in w.over(), 20) and p.poll() is None, w.over())
+    press("m")
+    says("filming until")
+    press("c", "2")
+    check("so does its own number", wait_for(lambda: not (w.folder / "press").exists(), 20) and wait_for(lambda: "which camera?" not in w.over(), 20) and len(titles()) == 2, titles())
+    press("c", "9", "1")
+    check("a number shows that one; one there is no camera for does nothing", wait_for(lambda: titles() == ["desk", "reach", "desk"], 30), titles())
+    check("...a film under way is ended and kept", len([n for n in w.films() if re.fullmatch(r".*-reach(-\d)?\.mp4", n)]) == 1, w.films())
+    (w.folder / "close").touch()
+    out, err = p.communicate(timeout=60)
+    check("closing the window ends it", p.returncode == 0 and "Traceback" not in err, (p.returncode, out, err))
+    (w.folder / "close").unlink()
+    (w.folder / "over").unlink()
+    p = w.start("live", "desk")
+    check("one that is named is shown and nothing asked", says("\\fs17") and "which camera?" not in w.over(), w.over())
+    press("q")
+    p.communicate(timeout=60)
+    w.conf.write_text(DEFAULT_CONFIG)
+    plug(w, TINY_LINE)
+    (w.folder / "over").unlink()
+    p = w.start("live")
+    check("with one plugged in it is shown at once", says("\\fs17") and "which camera?" not in w.over(), w.over())
+    press("c")
+    check("...and c says there is no other", says("no other camera is there"), w.over())
+    press("q")
+    p.communicate(timeout=60)
 
 
 def t_list_together(w: World, check: Checks) -> None:
@@ -4257,7 +4591,7 @@ def t_help(w: World, check: Checks) -> None:
     check("...as printed", file.read_text() == DEFAULT_CONFIG)
     check.has("...never over a file that is there", "[2] ERROR 060 [2]:", w.run(f"--create-config={file}").all())
     r = w.run("--config", os.fspath(file), "list")
-    check.has("...and it works as it is", "desk * yes 1080x1920 30 fps", r.all())
+    check.has("...and it works as it is", "desk * obsbot.tiny-3 yes 1080x1920 30 fps", r.all())
 
 
 def t_version(w: World, check: Checks) -> None:
@@ -4341,19 +4675,20 @@ def t_completion_words(w: World, check: Checks) -> None:
     def offers(*words: str) -> list[str]:
         return [line.partition(":")[0] for line in w.run("diag", "complete", *words).out.splitlines()]
     check("the commands first", offers()[:len(VERBS)] == list(VERBS), offers())
-    for words, wanted in ((("still",), ["desk", "nimbie", "hopper", "2"]), (("still", "nimbie"), []),
-                          (("-V", "film", "desk"), ["hopper", "2", "--seconds", "--"]), (("list",), ["desk", "nimbie"]),
+    both = ["desk", "nimbie", "obsbot.tiny-3", "logitech.0991"]
+    for words, wanted in ((("still",), [*both, "hopper", "2"]), (("still", "nimbie"), []),
+                          (("-V", "film", "desk"), ["hopper", "2", "--seconds", "--slow-mo", "--"]), (("list",), both),
                           (("aim", "desk"), ["hopper", "2", "pan=", "tilt=", "zoom=", "focus="]),
                           (("aim", "pan=3"), ["tilt=", "zoom=", "focus="])):
         check(f"after {' '.join(words)}", offers(*words) == wanted, offers(*words))
-    check("no camera is asked for it", w.calls() == "", w.calls())
+    check("no camera is asked for it: macOS says which there are", set(w.calls().splitlines()) == {"ffmpeg -hide_banner -f avfoundation -list_devices true -i "}, w.calls())
     w.conf.unlink()
     r = w.run("diag", "complete")
     check("without a config the commands alone, and no error", r.err == "" and offers()[:1] == ["list"], r.all())
     listed = {line.partition(":")[0] for line in complete(None, ())}
     check("every command and option of the usage is offered", all(
         name in listed for name in re.findall(r"(?m)^  ([a-z]+) |(?<=[ \[])(--?[A-Za-z-]+)(?=[ \]\n])", USAGE)
-        for name in name if name and name != "--seconds" and name != "--"), listed)
+        for name in name if name and name not in ("--seconds", "--slow-mo", "--")), listed)
 
 
 ON_TAB: Final = r"""
@@ -4371,7 +4706,7 @@ zpty -w z "PATH=\$OWN_PATH; fpath=(~/.zsh/completions \$fpath); autoload -Uz com
 zpty -w z "line() { print -r -- \"<\$BUFFER>\" }; zle -N line; bindkey '^T' line; print READY\$((1 + 1))"
 until_seen READY2
 for typed wanted in 'my-camera ' 'one picture' 'my-camera still d' '<my-camera still desk >' \
-    'my-camera film desk --s' '<my-camera film desk --seconds >'; do
+    'my-camera film desk --se' '<my-camera film desk --seconds >'; do
     seen=
     zpty -w -n z "$typed"$'\t'${${wanted:#<*}:+$'\t'}$'\x14'     # ^T: the line as it now is, which zsh redraws in bits
     until_seen $wanted
@@ -4391,7 +4726,7 @@ def t_completion_on_tab(w: World, check: Checks) -> None:
                        stdin=subprocess.DEVNULL, check=False)
     check("Tab in a real zsh offers commands, cameras and options", p.stdout.splitlines() == [
         "[my-camera ] offers one picture", "[my-camera still d] offers <my-camera still desk >",
-        "[my-camera film desk --s] offers <my-camera film desk --seconds >"], p.stdout + p.stderr)
+        "[my-camera film desk --se] offers <my-camera film desk --seconds >"], p.stdout + p.stderr)
 
 
 def t_unexpected(w: World, check: Checks) -> None:
@@ -4505,9 +4840,9 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_late, t_slow_mo, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
-    t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
+    t_list, t_plugged, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 

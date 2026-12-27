@@ -7,8 +7,18 @@
     my-camera live                       its picture in a window, as it happens
     my-camera aim hopper                 turn to the preset "hopper"
 
-It runs on macOS and films the cameras macOS lists: USB cameras and the built-in one. It turns those
-that take the standard requests of the USB video class (UVC).
+It runs on macOS and films the cameras macOS lists: USB cameras and the built-in one. It turns, zooms and sets
+those that take the standard requests of the USB video class (UVC). A camera plugged into USB needs no section
+in the config; the only one plugged in is used without being named, and with several `live` shows which there are.
+
+| camera | what it films | tried |
+|---|---|---|
+| OBSBOT Tiny 3 | up to 4K; 1920x1440 at 30, 1920x1080 at 120 pictures a second; on a motor | yes: [its page](OBSBOT-Tiny-3.md) |
+| Logitech Reach | 1920x1080 at 30 pictures a second, or at 60 without its own sound | yes: "Learned", below |
+| Logitech MX Brio, Master Series (960-001559) | 4K at 30, 1920x1080 at 60 pictures a second | no: known by its name only |
+| Logitech 046D:0991, an old webcam | 1600x1200 at 5 pictures a second | yes |
+| another USB camera | as macOS picks | - |
+| INSTAR IN-8415 and its 2K+ series | its RTSP stream | no: built from its documentation |
 
 It takes the stream of a network camera (RTSP), too, and turns INSTAR's 2K+ series (IN-8415). That part is
 built from INSTAR's documentation and tested against stand-ins only: **not tried on a real one yet**.
@@ -27,10 +37,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             one camera: its ranges and presets too
   still [<camera>] [<preset>]
                             one picture: <base>.jpg
-  film [<camera>] [<preset>] [--seconds N] [-- <command> [<arg>...]]
+  film [<camera>] [<preset>] [--slow-mo] [--seconds N] [-- <command> [<arg>...]]
                             a film with sound: <base>.mp4 -- N seconds, or as long as
-                            <command> runs on this terminal; one of the two is needed
-  live [<camera>] [<preset>]
+                            <command> runs on this terminal; one of the two is needed.
+                            --slow-mo: as many pictures a second as the camera can, to be
+                            played slowly; the film itself runs, and sounds, as fast as ever
+  live [<camera>] [<preset>] [--slow-mo]
                             its picture in a window, until that is closed (q). Keys, pressed in the
                             window or on this terminal, turn the camera, zoom, change its settings,
                             turn the picture, save presets, film and take pictures: h shows them all.
@@ -46,8 +58,10 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
   --run-tests [FILTER]      the tests
   --version  -h
 
-<camera>: a [camera <name>] section of the config; none: [my-camera] default,
-or the only camera there is. <preset>: its number, or its label.
+<camera>: a [camera <name>] section of the config, or one plugged into USB that has none.
+Each has a short name and <manufacturer>.<model> (or with _), as `list` shows them: reach,
+logitech.reach. None: [my-camera] default, or the only one plugged in. `live` shows which
+there are when several are plugged in. <preset>: its number, or its label.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -67,10 +81,12 @@ default = desk
 
 [camera desk]
 picture   = macos                         # a camera macOS lists (USB, built-in)
+model     =                               # its other name, <manufacturer>.<model>; empty: as found, obsbot.tiny-3
 device    = OBSBOT Tiny 3 StreamCamera    # the first whose name starts so, up to a ':'
 sound     = OBSBOT Tiny 3 Microphone      # empty: no sound
 size      = 1920x1080                     # empty: macOS picks
 framerate = 30
+slow-mo   =                               # its size and rate then: 1920x1080 120; empty: as its model is known for
 rotate    = 90                            # clockwise: 90, 180, 270; empty: as it comes
 control   = uvc                           # turns it over USB; empty: it cannot turn
 usb       = 3564:ff02
@@ -80,6 +96,7 @@ tilt      =                               # larger angle looks to: -80 to 80, ri
 # A network camera; not tried on a real one yet.
 # [camera entrance]
 # picture    = rtsp                       # the stream of a network camera
+# model      = instar.in-8415
 # url        = rtsp://192.0.2.20:554/livestream/11
 # login_file =                            # one line, user:password, chmod 600; empty: logins/entrance
 #                                         # in my-camera's state directory
@@ -88,14 +105,43 @@ tilt      =                               # larger angle looks to: -80 to 80, ri
 ```
 
 `picture` and `control` name a kind each: where the picture comes from (`macos`, `rtsp`), what turns the
-camera (`uvc`, `instar`). The other keys are the kind's own. One camera may stand in several sections, each with its size,
-rate and presets: a slow-motion one beside the everyday one.
+camera (`uvc`, `instar`). The other keys are the kind's own.
+
+**Slow motion** is a setting of a camera: `--slow-mo` for `film` and `live`, the key `o` in `live`. The camera then takes as
+many pictures a second as it can: an OBSBOT Tiny 3 120, a Logitech Reach or MX Brio 60, at 1920x1080 (`FASTEST` in
+`picture_macos.py`; `slow-mo` in its section says it for another one). The film runs as fast as life, with its sound and its
+times; played slowly it shows what is too quick for the eye: `mpv --speed=0.25 <film>`. A Reach films without its own
+microphone then, which gives only noise; another one in `sound` is kept.
 
 The config is the first of these that is there: `$MY_CAMERA_CONFIG`, `--config FILE`, `my-camera.conf`
 in the site's config directory (`CONFIG_SEARCH_DIR` in the site file), `~/.my-camera.conf`,
 `/etc/my-camera.conf`, `/usr/local/etc/my-camera.conf`. Where a site keeps a common and a machine's own
 file (`my-camera.conf.GLOBAL` and `my-camera.conf` in its config directory), both are read, key by key,
 the machine's own last.
+
+**Each camera has two names**, and either is taken wherever a camera is named: the short one, its section's, and
+`<manufacturer>.<model>` (or `<manufacturer>_<model>`): `reach` and `logitech.reach`, `desk` and `obsbot.tiny-3`. The second
+comes from the name macOS has for it and from its USB vendor ID; one macOS has no name for goes by its product ID
+(`logitech.0991`), one whose maker is not known here by its vendor ID (`1234.desk-cam`). `model` in its section says it
+otherwise; a network camera's stands there or is `instar.<its short name>`. When several sections are of one model, the
+model's name means the first.
+
+**A camera without a section.** What is plugged into USB and stands in no section is there all the same; its short name
+is its model: `mx-brio`, `reach`. It is filmed in the size its model
+is known for (`MODELS` in `picture_macos.py`; another one as macOS picks), at 30 pictures a second, with the microphone
+that has its name, and zoomed and set as far as it can be. A section with its `device` changes that:
+
+```ini
+[camera brio-60]
+picture   = macos
+device    = MX Brio
+size      = 1920x1080
+framerate = 60
+```
+
+**Which camera is meant when none is named.** The config's `default` while it is there. When it is unplugged, or the
+config names none, the only camera plugged into USB; my-camera says so. With several plugged in, `live` opens the default
+one and shows over it which there are.
 
 ## What it keeps
 
@@ -149,6 +195,8 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
 | `a` | the camera sets it by itself, or it is set by hand; focus, brightness and colours then stay as the camera had them: that takes some seconds, as the value is looked for in the picture |
 | `d` | its default, as the camera has it |
+| `c` | show the cameras that are there: `1` to `9`, or cursor keys and Return, show another one in place of this one; Esc or `c` stays. With several plugged in and none named, `live` begins with it. A film under way is ended and kept |
+| `o` | slow motion on, or off again: the camera is opened anew, a film under way is ended and kept |
 | `r` | turn the picture by a quarter, with the scene in it; it says what `rotate` keeps it so for `film` and `still`. The camera films as it is mounted: for the same scene in landscape instead of portrait, the camera itself is turned, then `r` until the scene stands upright |
 | `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
 | `t` | take a picture of what is shown: `<base>.jpg` |
@@ -196,12 +244,14 @@ itself. Its first film asks on that Mac's screen. Turning a camera over USB need
 
 ```
 $ my-camera list
-CAMERA  THERE  PICTURE           CAN                  LOOKS AT
-desk *  yes    1080x1920 30 fps  pan tilt zoom focus  pan 30 tilt 0 zoom 0 focus auto
-nimbie  no     1600x1200 5 fps   -                    -
+CAMERA  MODEL          THERE  PICTURE           LOOKS AT
+desk *  obsbot.tiny-3  yes    1080x1920 30 fps  pan 30 tilt 0 zoom 0 focus auto
+nimbie  logitech.0991  no     1600x1200 5 fps   -
 
 $ my-camera list desk
 desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps
+  model     obsbot.tiny-3
+  slow-mo   1080x1920, 120 fps
   looks at  pan 30 tilt 0 zoom 0 focus auto
   can       pan -130 to 130, tilt -90 to 90, zoom 0 to 100, focus 0 to 100 or auto
   presets   1 hopper: pan 30 tilt -10 zoom 0 focus auto
@@ -209,6 +259,7 @@ desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 f
 
 $ my-camera list entrance
 entrance: there, rtsp://192.0.2.20:554/livestream/11, its own size
+  model     instar.in-8415
   looks at  pan 20 % tilt 50 % (preset 1)
   can       pan 0 to 100 %, tilt 0 to 100 %
   presets   in the camera itself, 1 to 8: its own page and app show the same
@@ -261,6 +312,26 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-27 12:40 to 12:42  #FROM:the same Reach, filmed while its white balance was changed over USB
+- **The white balance it reports while that is automatic is not the one it uses:** it said about 4960 K, and set to that by hand
+  the picture was much bluer (its red against its blue 0.64 instead of 0.76); the same colours came at 6274 K. An OBSBOT
+  Tiny 3 always says 3700. So `a` in `live` looks for the value in the picture.
+- Its automatic is slow: handed back to it, the colours stayed as they were for 5 to 6 seconds, then went over within 2.
+- A picture may come later than usual, on a busy Mac for instance. `a` therefore looks at its result once more, 1.5 s later,
+  and searches again more slowly when that is another picture.
+
+### 2026-12-27 12:12 to 12:23  #FROM:a Logitech Reach on macOS 26, asked over USB and filmed (ffmpeg 9.1)
+- macOS calls it `Reach (StreamCam)`, its microphone the same; USB 046d:0948, a UVC 1.0 camera at 5 Gbit/s.
+- Its sizes: 176x144 to 1920x1080 at 5 to 30 pictures a second, as MJPEG at 60 too; 2304x1296 at 5 only.
+- It lets be set, its default in brackets: zoom 100 to 400 (100), pan and tilt -10 to 10 (0), focus 0 to 255 (automatic),
+  exposure 3 to 2047 (automatic; by hand 250), gain 0 to 255 (0), white balance 2000 to 7500 K (automatic; by hand 4000),
+  backlight 0 or 1 (0), brightness, contrast, saturation and sharpness 0 to 255 (128 each), flicker 50 or 60 Hz (60).
+- It has no motor: pan and tilt shift the part of the picture a zoom shows. Zoom 400 made things only about 1.2 times as
+  large at 1920x1080, although it reads 400 back. It focuses anew after a zoom, for about a second.
+- **At 60 pictures a second its own microphone gives noise at full level** (-10 dB on average, twice), at 30 a quiet room
+  (-75 dB). For 60 name another microphone in `sound`, or none.
+- It has six units of its maker's own (USB extension units). What they do is not known, and nothing is sent to them.
 
 ### 2026-12-27 01:25  #FROM:macOS 26 (CoreGraphics) and mpv 0.42.0, tried with a test picture
 - macOS tells every program where any other's windows stand, without a permission (`CGWindowListCopyWindowInfo`, about

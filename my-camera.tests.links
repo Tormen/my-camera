@@ -118,3 +118,16 @@ _where	live window place	where it opens
 _kept	live window place	what was written down
 _keep	live window place	what is written down
 closed	live window place	where it stands is seen while it is open
+with_plugged	plugged	what is plugged in, and which one is meant
+new_name	plugged	a camera's own name
+plugged	plugged	as macOS lists it
+live	live choose	one camera after the other
+offer	live choose	the cameras over the picture
+_choose	live choose	the keys while they are shown
+model_name	plugged	a camera's manufacturer and model
+camera	list	a camera by either of its names
+_hold	live late	a picture that comes late
+LATE	live late	how late it may come
+slow_mo	slow mo	a camera at its fastest
+toggled	slow mo	slow motion on and off
+FASTEST	slow mo	how fast each model is

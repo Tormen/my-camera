@@ -5,11 +5,13 @@ these pictures are taken by MyCamera.app, which this module builds and signs."""
 
 from __future__ import annotations
 
+import copy
 import functools
 import os
 import re
 import threading
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -34,6 +36,16 @@ APP_FILES: Final[dict[str, tuple[str, int]]] = {
 }
 # ffmpeg asks a camera for yuv420p, which none seen has, and then takes this one with a warning
 PIXEL_FORMAT: Final = "uyvy422"
+# A camera known here, by the beginning of its name: who made it, and the size and the rate it is filmed with when no
+# config section describes it. Of another one macOS picks the size
+MODELS: Final[Mapping[str, tuple[str, str, str]]] = {"Reach": ("logitech", "1920x1080", "30"), "MX Brio": ("logitech", "3840x2160", "30")}
+# How a camera known here films fastest, by the beginning of its name: the size, the rate, and whether its own microphone
+# works then (a Reach's gives noise at full level at 60 pictures a second)
+FASTEST: Final[Mapping[str, tuple[str, str, bool]]] = {
+    "OBSBOT Tiny 3": ("1920x1080", "120", True), "Reach": ("1920x1080", "60", False), "MX Brio": ("1920x1080", "60", True)}
+MAKERS: Final[Mapping[str, str]] = {"046d": "logitech", "3564": "obsbot", "05ac": "apple"}      # by their USB vendor ID
+APPLES: Final = ("facetime", "macbook", "imac", "studio")       # how the names of the cameras begin that are built in
+APPLE: Final = "05ac:"          # a camera of its own that is on USB is built in, or into a display
 
 
 @dataclass(frozen=True)
@@ -41,11 +53,13 @@ class Devices:
     """The names ffmpeg lists, in its order."""
     cameras: tuple[str, ...]
     microphones: tuple[str, ...]
+    usb: Mapping[str, str] = field(default_factory=dict[str, str])      # of a camera plugged in: its vendor and product ID
 
 
 def devices_in(text: str) -> Devices | None:
     """The devices in the TEXT of `ffmpeg -list_devices`; None: it holds no list."""
     names: dict[str, list[str]] = {}
+    usb: dict[str, str] = {}
     section = ""
     for line in text.splitlines():
         if m := re.search(r"AVFoundation (video|audio) devices:", line):
@@ -53,9 +67,12 @@ def devices_in(text: str) -> Devices | None:
             names[section] = []
         elif section and (m := re.match(r"\[[^\]]*\] \[\d+\] (.*?)(?:  \[uid:.*)?$", line)):
             names[section].append(m.group(1))
+            # where it is plugged in, then its vendor and its product, in one number
+            if section == "video" and (its := re.search(r"\[uid:0x[0-9a-f]+?([0-9a-f]{4})([0-9a-f]{4})\]", line)):
+                usb[m.group(1)] = f"{its[1]}:{its[2]}"
     if "video" not in names:
         return None
-    return Devices(tuple(names["video"]), tuple(names.get("audio", ())))
+    return Devices(tuple(names["video"]), tuple(names.get("audio", ())), {name: its for name, its in usb.items() if not its.startswith(APPLE)})
 
 
 _ONE_ASKS: Final = threading.Lock()     # `list` asks for all cameras at once
@@ -83,6 +100,22 @@ def ffmpeg_name(name: str) -> str:
     return name.split(":", 1)[0].strip()
 
 
+def model_name(device: str, usb: str = "") -> str:
+    """The camera macOS calls DEVICE, on USB under the vendor and product ID USB, as <manufacturer>.<model>: "OBSBOT Tiny 3
+    StreamCamera" is obsbot.tiny-3. One macOS has no name for goes by its product ID."""
+    if ids := re.match(r"USB Camera VID:(\d+) PID:(\d+)", device):
+        vendor, model = f"{int(ids[1]):04x}", f"{int(ids[2]):04x}"
+        return f"{MAKERS.get(vendor, vendor)}.{model}"
+    words = re.findall(r"[a-z0-9_-]+", device.partition(" (")[0].lower())
+    first, vendor = words[0] if words else "", usb.partition(":")[0]
+    maker = next((its for model, (its, _, _) in MODELS.items() if device.startswith(model)), "") or MAKERS.get(vendor, vendor) or (
+        first if first in MAKERS.values() else "apple" if first in APPLES else "unknown")
+    named = words[1:] if first == maker else words
+    while len(named) > 1 and named[-1] in ("camera", "streamcamera"):
+        named.pop()
+    return f"{maker}.{'-'.join(named) or 'camera'}"
+
+
 class MacPicture:
     """One camera of this Mac, by the beginning of its name: a number would be another camera's
     after the next one is plugged in."""
@@ -90,19 +123,34 @@ class MacPicture:
     def __init__(self, section: Section) -> None:
         self._camera = section.camera
         self._device = ffmpeg_name(section.get("device"))
+        self._model = model_name(section.get("device"))
         self._sound = ffmpeg_name(section.get("sound"))
         self._size = section.get("size")
         self._framerate = section.get("framerate")
+        self._fastest = section.get("slow-mo")
         if not self._device:
             raise section.bad("024", "device", "the beginning of a name macOS lists")
         if self._size and not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]*", self._size):
             raise section.bad("025", "size", "WIDTHxHEIGHT (1920x1080), or nothing: macOS picks")
         if self._framerate and not (re.fullmatch(r"[0-9]+(\.[0-9]+)?", self._framerate) and float(self._framerate)):
             raise section.bad("026", "framerate", "a number above 0 (30), or nothing: macOS picks")
+        if self._fastest and not re.fullmatch(r"[1-9][0-9]*x[1-9][0-9]* +[1-9][0-9]*", self._fastest):
+            raise section.bad("098", "slow-mo", "WIDTHxHEIGHT and pictures a second (1920x1080 120), or nothing: as its model is known for")
 
     def about(self) -> About:
         width, _, height = self._size.partition("x")
-        return About(self._device, (int(width), int(height)) if height else None, self._framerate)
+        return About(self._device, (int(width), int(height)) if height else None, self._framerate, self._model)
+
+    def slow_mo(self) -> MacPicture | None:
+        """It at its fastest, to be played slowly; None: not known for this one."""
+        known = next((its for model, its in FASTEST.items() if self._device.startswith(model)), None)
+        if not known and not self._fastest:
+            return None
+        fast = copy.copy(self)
+        fast._size, fast._framerate = self._fastest.split() if self._fastest else known[:2] if known else ("", "")
+        if known and not known[2] and self._sound.startswith(self._device.partition(" (")[0]):
+            fast._sound = ""
+        return fast
 
     def absent(self) -> str | None:
         cameras = devices().cameras
@@ -123,6 +171,20 @@ class MacPicture:
         return FilmJob(input_args=("-f", "avfoundation", *mode, "-pixel_format", PIXEL_FORMAT,
                                    "-i", f"{self._device}:{self._sound or 'none'}"),
                        stdin=None, secrets=(), app=True, clock="uptime")
+
+
+def plugged() -> dict[str, dict[str, str]]:
+    """The cameras plugged into this Mac now, asked afresh: the name macOS has for each, and the section that would describe
+    it. Such a camera is turned, zoomed and set over USB as far as it can be."""
+    with _ONE_ASKS:
+        _listed.cache_clear()
+    now, found = devices(), dict[str, dict[str, str]]()
+    for name, usb in now.usb.items():
+        own = ffmpeg_name(name).partition(" (")[0]          # as its microphone's name begins, too
+        _, size, framerate = next((mode for model, mode in MODELS.items() if name.startswith(model)), ("", "", "30"))
+        found[name] = {"picture": "macos", "model": model_name(name, usb), "device": ffmpeg_name(name), "size": size, "framerate": framerate, "control": "uvc", "usb": usb,
+                       "sound": next((ffmpeg_name(sound) for sound in now.microphones if sound.startswith(own)), "")}
+    return found
 
 
 def make(section: Section) -> MacPicture:

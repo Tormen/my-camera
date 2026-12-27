@@ -49,8 +49,11 @@ class Backend(Protocol):
 
 
 def libusb() -> Backend | None:
-    """pyusb's backend; None: there is no libusb for it."""
-    return cast("Backend | None", importlib.import_module("usb.backend.libusb1").get_backend())
+    """pyusb's backend; None: there is no libusb for it, or no pyusb, for the first such camera plugged in while `live` runs."""
+    try:
+        return cast("Backend | None", importlib.import_module("usb.backend.libusb1").get_backend())
+    except ImportError:
+        return None
 
 
 Part = Literal["lens", "picture"]     # the camera terminal, the processing unit: what the camera does before and after its sensor
