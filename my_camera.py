@@ -2561,6 +2561,9 @@ class StandInUsb:
                 state[key] = int.from_bytes(data, "little")
             now = bytes.fromhex(TINY3_PICTURE_SAYS[wValue >> 8][0x81 if bRequest == 0x01 else bRequest])
             answer = int(state[key]).to_bytes(len(now), "little") if key in state and bRequest in (0x01, 0x81) else now
+            if state.get("garbled") and bRequest in (0x81, 0x82, 0x83, 0x84, 0x87):
+                state["garbled"] -= 1
+                answer = b"\xe8\x9a"[:len(now)]
         elif wIndex != 0x0100:                      # camera terminal 1 of interface 0
             raise OSError("[Errno 32] Pipe error")
         elif bmRequestType == 0x21:
@@ -3272,6 +3275,25 @@ def t_uvc_by_speed(w: World, check: Checks) -> None:
     c, clock = camera(read_only=0x0E)
     look = arrive(c, Pose(20, -30), clock)
     check("a camera without speeds is sent the angle", look.pose == Pose(20, -30, 0, "auto"), look)
+
+
+def t_uvc_impossible(w: World, check: Checks) -> None:
+    """2026-12-27, a Tiny 3 used by two programs: live showed "brightness -25880  contrast 39656  saturation 39656  hue -25880"."""
+    import control_uvc
+    def said() -> dict[str, float]:
+        c = control_uvc.Uvc(Section("desk", {"usb": "3564:ff02"}, w.state), lambda: cast(control_uvc.Backend, StandInUsb(w.usb)))
+        return {setting.name: setting.value for setting in c.settings()}
+    w.usb_is(usb_state())
+    right = said()
+    check("as it answers when all is well", right["brightness"] == right["contrast"] == 50, right)
+    for garbled in (1, 5, 12):                  # one wrong value; its range too; for longer
+        w.usb_is(usb_state(garbled=garbled))
+        check(f"{garbled} impossible answer(s): asked again until they make sense", said() == right, said())
+    w.usb_is(usb_state(garbled=9999))
+    r = w.run("save", "desk", "x", "picture")
+    check.has("it never makes sense: an error, which says what came", "ERROR 119 [1]: desk: impossible answer: gain 39656, its range 39656 to 39656 - asked 5 times; "
+              "does another program use the camera? -- close it, or plug the camera in anew", r.all())
+    check("...and no preset keeps such a number", not list(w.state.rglob("presets/desk/*.json")), r.all())
 
 
 def t_uvc_errors(w: World, check: Checks) -> None:
@@ -5468,7 +5490,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_suite_run_list, t_suite_codes, t_suite_nothing_private, t_suite_readme,
     t_config_kinds, t_config_layers, t_config_search, t_config_errors, t_site_conf,
     t_pose_text, t_arrive_slowly, t_arrive_late_start, t_arrive_already_there, t_arrive_dropped_tilt, t_arrive_never_still, t_arrive_blind,
-    t_usb_stand_in, t_uvc_reads, t_uvc_moves, t_uvc_by_speed, t_uvc_errors, t_mac_app, t_mac_devices, t_new_kind,
+    t_usb_stand_in, t_uvc_reads, t_uvc_moves, t_uvc_by_speed, t_uvc_impossible, t_uvc_errors, t_mac_app, t_mac_devices, t_new_kind,
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,

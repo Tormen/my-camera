@@ -23,6 +23,7 @@ NEEDS: Final = ("pyusb",)   # macOS offers no command for USB control requests
 
 GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_INFO, GET_DEF, SET_CUR = 0x81, 0x82, 0x83, 0x84, 0x86, 0x87, 0x01
 OBSBOT: Final = "3564:"      # its cameras set the gain with the exposure, and do not say so in GET_INFO (Tiny 3)
+ASKED: Final = 5            # times a setting is asked for before an impossible answer counts
 CAN_BE_SET: Final = 0x02    # in GET_INFO's answer
 TIMEOUT_MS: Final = 1000
 SLOW: Final = 6             # a push goes at a 6th of the fastest speed: slower, the Tiny 3 does not rise
@@ -195,7 +196,7 @@ class Uvc:
         with self._opened() as ask:
             for kept in SETTINGS:
                 if ask.can_set(kept.knob):
-                    value, low, high, step, usual = (ask.get(request, kept.knob)[0] for request in (GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF))
+                    value, low, high, step, usual = self._believed(ask, kept.knob)
                     if kept.knob is ZOOM and self._zoom_sent and self._clock.monotonic() - self._zoom_sent[1] < GLIDES:
                         value = self._zoom_sent[0]              # a Tiny 3 says where it is on its way there
                     auto = ask.get(GET_CUR, kept.auto)[0] != kept.by_hand if kept.auto and ask.can_set(kept.auto) else None
@@ -203,6 +204,19 @@ class Uvc:
         if self._usb.startswith(OBSBOT) and any(setting.name == "exposure" and setting.auto for setting in found):
             return [dataclasses.replace(setting, once="exposure is by hand") if setting.name == "gain" else setting for setting in found]
         return found
+
+    def _believed(self, ask: Asker, knob: Knob) -> tuple[float, ...]:
+        """How KNOB stands: its value, least, most, step and default. A Tiny 3 that two programs used at once said the
+        same impossible number for all of its picture's settings, and the right ones later: so it is asked again."""
+        value = low = high = step = usual = 0.0
+        for n in range(ASKED):
+            if n:
+                self._clock.sleep(0.2)
+            value, low, high, step, usual = (ask.get(request, knob)[0] for request in (GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF))
+            if low <= value <= high and 0 <= step <= max(1, high - low):
+                return value, low, high, step, usual
+        raise Err("119", f"{self._camera}: impossible answer: {knob.name} {value:g}, its range {low:g} to {high:g}", 1,
+                  f"asked {ASKED} times; does another program use the camera? -- close it, or plug the camera in anew")
 
     def modes(self) -> list[str]:
         """The sizes its picture can come in, as Camera.mode has them."""

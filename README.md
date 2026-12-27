@@ -380,6 +380,14 @@ recording of a real one, a network camera a stand-in on this machine, built from
 
 ## Learned
 
+### 2026-12-27 23:49  #FROM:an OBSBOT Tiny 3 used by two programs at once, a live picture and an `aim` that turned it
+
+- The live picture was striped for a while, and the camera answered one and the same impossible number for all settings of its
+  picture: brightness and hue -25880, contrast, saturation and sharpness 39656 (both are the bytes e8 9a). Later both were
+  right again. So a setting outside its range is asked for again, and is an error (119) when it stays so.
+- After it was plugged in anew it reached tilt -83 where it had reached -95 before: a preset's tilt holds until the camera is
+  put up differently.
+
 ### 2026-12-27 22:14 to 23:42  #FROM:an MX Brio, an OBSBOT Tiny 3, and the MX Brio again, in the same place over a desk by lamp light, filmed while each setting was changed
 
 - Thin handwriting on paper, the narrowest edge each can show: the MX Brio 0.45 mm at 1920x1080 as it comes (0.38 with
@@ -389,7 +397,8 @@ recording of a real one, a network camera a stand-in on this machine, built from
   set by hand fits one light only; with it on automatic the strokes are 32 percent darker, the edge 0.22 mm.
 - **The MX Brio has 3840x2160 at USB 3 only, and the cable decides that:** one cable gave USB 2 in the hub and in the
   computer itself, another try USB 3 at once. `list` says `missing` as long as it is at USB 2.
-- The Tiny 3 gives 3840x2160 at 30 pictures a second at USB 2 as well.
+- **The Tiny 3 is a USB 2 device itself:** it says so (bcdUSB 0200), and on the cable and the port that gave the MX Brio USB 3
+  it stayed at USB 2. It gives 3840x2160 at 30 pictures a second all the same, as sharp on either cable (0.26 and 0.27 mm).
 - The MX Brio's autofocus was as good as its best by hand (51). Sharpness 255 shows no finer edge than 191, with more noise.
 - Its automatic exposure made the paper bright (230 of 255, nothing lost in white), and thin strokes only 21 percent darker
   than it. Its automatic white balance made the paper blue-green; it was neutral between 5500 and 6500.
