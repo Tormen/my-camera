@@ -36,9 +36,10 @@ APP_FILES: Final[dict[str, tuple[str, int]]] = {
 }
 # ffmpeg asks a camera for yuv420p, which none seen has, and then takes this one with a warning
 PIXEL_FORMAT: Final = "uyvy422"
-# A camera known here, by the beginning of its name: who made it, and the size and the rate it is filmed with when no
-# config section describes it. Of another one macOS picks the size
-MODELS: Final[Mapping[str, tuple[str, str, str]]] = {"Reach": ("logitech", "1920x1080", "30"), "MX Brio": ("logitech", "3840x2160", "30")}
+# A camera known here, by the beginning of its name: who made it, its short name, and the size and the rate it is filmed with
+# when no config section describes it. Of another one macOS picks the size
+MODELS: Final[Mapping[str, tuple[str, str, str, str]]] = {
+    "Reach": ("logitech", "reach", "1920x1080", "30"), "MX Brio": ("logitech", "brio", "3840x2160", "30")}
 # How a camera known here films fastest, by the beginning of its name: the size, the rate, and whether its own microphone
 # works then (a Reach's gives noise at full level at 60 pictures a second)
 FASTEST: Final[Mapping[str, tuple[str, str, bool]]] = {
@@ -108,7 +109,7 @@ def model_name(device: str, usb: str = "") -> str:
         return f"{MAKERS.get(vendor, vendor)}.{model}"
     words = re.findall(r"[a-z0-9_-]+", device.partition(" (")[0].lower())
     first, vendor = words[0] if words else "", usb.partition(":")[0]
-    maker = next((its for model, (its, _, _) in MODELS.items() if device.startswith(model)), "") or MAKERS.get(vendor, vendor) or (
+    maker = next((its for model, (its, *_) in MODELS.items() if device.startswith(model)), "") or MAKERS.get(vendor, vendor) or (
         first if first in MAKERS.values() else "apple" if first in APPLES else "unknown")
     named = words[1:] if first == maker else words
     while len(named) > 1 and named[-1] in ("camera", "streamcamera"):
@@ -180,14 +181,15 @@ class MacPicture:
 
 def plugged() -> dict[str, dict[str, str]]:
     """The cameras plugged into this Mac now, asked afresh: the name macOS has for each, and the section that would describe
-    it. Such a camera is turned, zoomed and set over USB as far as it can be."""
+    it, with its short name as `name`. Such a camera is turned, zoomed and set over USB as far as it can be."""
     with _ONE_ASKS:
         _listed.cache_clear()
     now, found = devices(), dict[str, dict[str, str]]()
     for name, usb in now.usb.items():
         own = ffmpeg_name(name).partition(" (")[0]          # as its microphone's name begins, too
-        _, size, framerate = next((mode for model, mode in MODELS.items() if name.startswith(model)), ("", "", "30"))
-        found[name] = {"picture": "macos", "model": model_name(name, usb), "device": ffmpeg_name(name), "size": size, "framerate": framerate, "control": "uvc", "usb": usb,
+        model = model_name(name, usb)
+        _, short, size, framerate = next((its for known, its in MODELS.items() if name.startswith(known)), ("", model.partition(".")[2], "", "30"))
+        found[name] = {"name": short, "picture": "macos", "model": model, "device": ffmpeg_name(name), "size": size, "framerate": framerate, "control": "uvc", "usb": usb,
                        "sound": next((ffmpeg_name(sound) for sound in now.microphones if sound.startswith(own)), "")}
     return found
 

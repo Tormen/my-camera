@@ -1,15 +1,18 @@
 """How good a camera's picture is: `my-camera quality`. ffmpeg measures it as it comes in, eight pictures at a
-time, and nothing of it is kept."""
+time, and nothing of the picture is kept; what was measured is, with --sample."""
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
-from my_camera import OUT, SCRIPT_NAME, Camera, Control, Err, Recording, Setting, number, undisturbed
+from my_camera import OUT, SCRIPT_NAME, Camera, Control, Err, Recording, Setting, number, undisturbed, write_atomic
 
 TOGETHER: Final = 8         # pictures averaged, which takes most of the noise away; what differs from that is the noise
 FINE: Final = 600           # detail is what a blur by this part of the picture's width takes away: the strokes of a pen
@@ -17,6 +20,7 @@ HOLD: Final = 1.3           # seconds until a camera shows a value it was given:
 BETTER: Final = 1.05        # so much more detail makes another value worth it: less is within what two looks differ
 LOST: Final = 3             # percent more of the picture white or black: that costs more than detail elsewhere is worth
 CAST: Final = 20            # two cameras' colours further apart than this do not come from their makers' taste
+APART: Final = 30 * 60      # seconds between two samples after which the light in the room may well be another one
 TRIED: Final = ("focus", "sharpness", "backlight", "contrast")     # in this order: the lens comes first
 _SAID = re.compile(r"\[metadata@(\w+) @ \w+\] (?:frame:(\d+) |lavfi\.\w+\.([\w.]+)=([\d.]+))")
 
@@ -34,6 +38,62 @@ class Quality:
     @property
     def lost(self) -> float:
         return self.white + self.black
+
+
+@dataclass(frozen=True)
+class Tried:
+    """What trying a camera's settings came to: those that were better, each as <name>=<value>, and the picture with them."""
+    better: list[str]
+    seen: Quality
+
+
+@dataclass(frozen=True)
+class Sample:
+    """One camera's measurement, kept to be compared with another's later. `settings`: "" as they were, else what was better."""
+    camera: str
+    size: str
+    at: float           # seconds since 1970
+    settings: str
+    quality: Quality
+
+    @property
+    def name(self) -> str:
+        return f"{self.camera}, best" if self.settings else self.camera
+
+
+def keep(folder: Path, samples: Sequence[Sample]) -> Path:
+    """SAMPLES of one camera, taken together, in a new file in FOLDER."""
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / f"{time.strftime('%Y-%m-%d_%H%M%S', time.localtime(samples[0].at))}-{samples[0].camera}.json"
+    write_atomic(file, json.dumps([dataclasses.asdict(s) for s in samples], indent=1) + "\n", 0o640)
+    return file
+
+
+def kept(folder: Path) -> list[Sample]:
+    """The newest samples of each camera in FOLDER, the camera sampled first first."""
+    newest: dict[str, list[Sample]] = {}
+    for file in sorted(folder.glob("*.json")):
+        try:
+            found = [Sample(**{**one, "quality": Quality(**one["quality"])}) for one in json.loads(file.read_text(encoding="utf-8"))]
+            newest.pop(found[0].camera, None)
+            newest[found[0].camera] = found
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            raise Err("116", f"{file}: no sample of this version: {e}", 1, "move it away, and sample that camera again") from e
+    return [s for found in newest.values() for s in found]
+
+
+def compare_kept(folder: Path) -> None:
+    """The table of the samples in FOLDER, and what follows from it."""
+    samples = kept(folder)
+    if not samples:
+        raise Err("117", "quality --samples: there is no sample yet", 1, f"{SCRIPT_NAME} quality --sample <camera> takes one")
+    compare([(s.name, s.quality) for s in samples], [("SAMPLED", *(time.strftime("%Y-%m-%d %H:%M", time.localtime(s.at)) for s in samples)),
+                                                       ("SIZE", *(s.size for s in samples))])
+    for s in samples:
+        if s.settings:
+            OUT.say(f"  {s.name}: {s.settings}")
+    if max(s.at for s in samples) - min(s.at for s in samples) > APART:
+        OUT.warn("the samples are more than half an hour apart: the light may have changed", "it changes every column but SIZE")
 
 
 def graph(width: int) -> str:
@@ -95,7 +155,7 @@ def try_one(control: Control, setting: Setting, look: Callable[[], Quality]) -> 
     focus = setting.name == "focus"
     was = look()
 
-    def kept(q: Quality) -> bool:
+    def lossless(q: Quality) -> bool:
         """Whether Q lost nothing. A lens cannot lose anything: what is dark is darker when it is sharp."""
         return focus or q.lost <= was.lost + LOST
 
@@ -105,7 +165,7 @@ def try_one(control: Control, setting: Setting, look: Callable[[], Quality]) -> 
                 control.set(setting.name, value)
                 seen[value] = look()
                 OUT.detail(f"  {setting.name} {number(value)}: {line(seen[value])}")
-        return max(seen, key=lambda value: seen[value].detail * kept(seen[value]))
+        return max(seen, key=lambda value: seen[value].detail * lossless(seen[value]))
     parts = 10 if focus else 4                              # sharp is a small part of all a lens can do
     best = tried(values(setting, parts))
     if focus:
@@ -113,13 +173,13 @@ def try_one(control: Control, setting: Setting, look: Callable[[], Quality]) -> 
         best = tried(best + round(n * third / setting.step) * setting.step for n in (-2, -1, 1, 2))
     control.set(setting.name, setting.auto or setting.value)
     before, was = was, look()
-    if kept(seen[best]) and seen[best].detail >= max(before.detail, was.detail) * BETTER:
+    if lossless(seen[best]) and seen[best].detail >= max(before.detail, was.detail) * BETTER:
         control.set(setting.name, best)
         return best, was, look()
     return None, was, was
 
 
-def try_settings(camera: Camera, control: Control, rec: Recording) -> None:
+def try_settings(camera: Camera, control: Control, rec: Recording) -> Tried:
     """Tries one setting after the other, each with the best of those before it; at the end all is as it was."""
     settings = {s.name: s for s in control.settings() if not s.once and not s.words}
     tried = [settings[name] for name in TRIED if name in settings]
@@ -146,6 +206,7 @@ def try_settings(camera: Camera, control: Control, rec: Recording) -> None:
                 f"{first.noise:.1f} -> {seen.noise:.1f} %")
     if not left:
         OUT.say("    now         all as it was" + (f". To keep that as a preset: {SCRIPT_NAME} save {camera.name} <preset> all {' '.join(better)}" if better else ""))
+    return Tried(better, seen)
 
 
 def put_back(control: Control, tried: Sequence[Setting]) -> list[str]:
@@ -163,11 +224,12 @@ def line(q: Quality) -> str:
     return f"detail {q.detail:.1f} %, noise {q.noise:.1f} %, white {q.white:.0f} %, black {q.black:.0f} %"
 
 
-def compare(found: Sequence[tuple[str, Quality]]) -> None:
-    """The table, and what follows from it for several cameras."""
-    OUT.table([("CAMERA", "DETAIL", "NOISE", "BRIGHT", "WHITE", "BLACK", "COLOUR"), *(
+def compare(found: Sequence[tuple[str, Quality]], more: Sequence[Sequence[str]] = ()) -> None:
+    """The table, with MORE columns, each with its title first, and what follows from it for several cameras."""
+    rows = [("CAMERA", "DETAIL", "NOISE", "BRIGHT", "WHITE", "BLACK", "COLOUR"), *(
         (name, f"{q.detail:.1f} %", f"{q.noise:.1f} %", f"{q.bright:.0f} %", f"{q.white:.0f} %", f"{q.black:.0f} %", f"{q.colour:+.0f}")
-        for name, q in found)])
+        for name, q in found)]
+    OUT.table([(*row, *(column[n] for column in more)) for n, row in enumerate(rows)])
     if len(found) < 2:
         return
     (first, a), (second, b), *_ = sorted(found, key=lambda one: -one[1].detail)

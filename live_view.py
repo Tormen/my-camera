@@ -45,9 +45,9 @@ def ends(axis: Axis, value: float, can: Range) -> list[tuple[str, str, str, Colo
     return found
 
 
-def text(x: float, y: float, corner: int, lines: Sequence[str], colour: Colour = WHITE) -> str:
+def text(x: float, y: float, corner: int, lines: Sequence[str], colour: Colour = WHITE, size: float = 22) -> str:
     """LINES at X, Y, which is the CORNER of them that a number pad has there (7: the upper left)."""
-    return f"{{\\an{corner}\\pos({x:g},{y:g})\\fs22\\bord3\\shad0\\3c&H000000&\\c&H{colour}&}}" + "\\N".join(plain(line) for line in lines)
+    return f"{{\\an{corner}\\pos({x:g},{y:g})\\fs{size:g}\\bord3\\shad0\\3c&H000000&\\c&H{colour}&}}" + "\\N".join(plain(line) for line in lines)
 
 
 def box(x: float, y: float, width: float, height: float, colour: Colour, clear: str = "00") -> str:
@@ -129,16 +129,17 @@ def drawn(shown: Shown, wide: int) -> str:
     if shown.presets and not shown.keys:
         found.append(text(14, bottom - 2 * LINE, 1, shown.presets))
     if shown.keys:
-        high, top = LINE * len(shown.keys), (HIGH - LINE * len(shown.keys)) / 2 - 8
+        line = min(LINE, (HIGH - 40) // len(shown.keys))        # many stand closer
+        high, top = line * len(shown.keys), (HIGH - line * len(shown.keys)) / 2 - 8
         width = min(wide, 520)
         left = (wide - width) / 2
         found.append(box(left, top - 10, width, high + 20, "000000", "30"))
         for n, row in enumerate(shown.keys):
             if row.chosen:
-                found.append(box(left, top + n * LINE - 1, width, LINE, MARKED, "30"))
+                found.append(box(left, top + n * line - 1, width, line, MARKED, "30"))
             does = f"{row.does} (active {row.active})" if row.active else row.does
-            found += [text(left + 80, top + n * LINE, 9, [row.key], GREY if row.active else YELLOW),
-                      text(left + 94, top + n * LINE, 7, [does], GREY if row.active else WHITE)]
+            found += [text(left + 80, top + n * line, 9, [row.key], GREY if row.active else YELLOW, min(22, line - 1)),
+                      text(left + 94, top + n * line, 7, [does], GREY if row.active else WHITE, min(22, line - 1))]
     return "\n".join(found)
 
 

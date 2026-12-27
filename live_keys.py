@@ -12,7 +12,7 @@ import termios
 import textwrap
 import time
 import tty
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import inf, sqrt
 from pathlib import Path
@@ -21,8 +21,8 @@ from typing import Final
 
 from live_view import Row, View, turned
 from live_window import ESC, Window
-from my_camera import (LABEL, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, check_aim,
-                       check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, with_plugged)
+from my_camera import (LABEL, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
+                       check_aim, check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -191,8 +191,7 @@ class Steering:
         self._film: Path | None = None      # under way
         self._offered: list[Camera] = []    # the cameras to choose from, while they are shown
         self._marked = 0                    # of them
-        self.chosen: Camera | None = None   # the one to be shown in place of this one
-        self.bring_to: Preset | None = None     # ...and where it is to look, and how
+        self.then: Then | None = None       # what is to be shown in place of this
 
     def __enter__(self) -> Steering:
         self._keys.__enter__()              # first: a key pressed as soon as it is named counts
@@ -263,7 +262,8 @@ class Steering:
             found.append(Row("o", f"slow-mo: {'off' if self._camera.slow_mo else 'on'}, {fps} pictures a second"))
         found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
-                Row("t", "take a picture"), Row("c", "choose another camera"), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
+                Row("t", "take a picture"), Row("c", "choose another camera"), Row("S", "choose the size of the picture"),
+                Row(":", "type what to set, as on the command line: sharpness=75"), *([Row("B", "look for the best settings, about a minute")] if self._settings else []), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
         return sorted(found, key=lambda row: (row.key.lower(), row.key.isupper()) if row.key.isalpha() else ("", False))
 
     def next(self, ended: Callable[[], bool]) -> bool:
@@ -279,10 +279,19 @@ class Steering:
                 return self._choose(key)
             if key == "c":
                 self.offer()
+            elif key == "S":
+                self._offer_sizes()
+            elif key == ":":
+                self._type(ended)
+            elif key == "B" and not self._camera.control:
+                self._say("nothing of it can be set from here")
+            elif key == "B":
+                self.then = Then(self._camera, try_settings=True)
+                self._say("looking for the best settings: the picture is back in about a minute")
             self._picture(key)
-            if not self.chosen and (control := self._camera.control):
+            if not self.then and (control := self._camera.control):
                 self._steer(control, key, ended)
-            if self.chosen:
+            if self.then:
                 return False
         except Err as e:
             OUT.warn(e.text, *e.hints)
@@ -304,10 +313,57 @@ class Steering:
         OUT.say(f"  cameras: {', '.join(f'key {n}: {name}' if n <= 9 else name for n, name in enumerate(names, 1))}")
         self._show_offered()
 
+    def _offer_sizes(self) -> None:
+        """Shows the sizes this camera's picture can come in, to choose one."""
+        modes = self._camera.modes()
+        if not modes:
+            self._say("it does not say its sizes: type one, as : and size=1920x1080")
+            return
+        self._offered = [self._camera.at(mode) for mode in modes]
+        now = self._camera.mode().partition(" ")[0]
+        self._marked = next((n for n, mode in enumerate(modes) if mode.partition(" ")[0] == now), 0)
+        OUT.say(f"  sizes: {', '.join(f'key {n}: {mode}' if n <= 9 else mode for n, mode in enumerate((m.replace(' ', '@') for m in modes), 1))}")
+        self._show_offered()
+
+    def _sizes_offered(self) -> bool:
+        """Whether what is offered is this camera, in its sizes."""
+        return all(camera.name == self._camera.name for camera in self._offered)
+
     def _show_offered(self) -> None:
-        rows = [Row(f"{n}" if n <= 9 else "", " ".join(filter(None, (camera.name, f"({camera.model})", camera.size(), (fps := camera.picture.about().framerate) and f"{fps} fps"))),
+        sizes = self._sizes_offered()
+        rows = [Row(f"{n}" if n <= 9 else "", " ".join(filter(None, (*(() if sizes else (camera.name, f"({camera.model})")), camera.size(),
+                                                                      (fps := camera.picture.about().framerate) and f"{fps} fps"))),
                     chosen=n == self._marked + 1) for n, camera in enumerate(self._offered, 1)]
-        self._view.set(keys=rows, asked=f"which camera? 1 to {min(9, len(rows))}, or \u2191 \u2193 and Return (later: c)")
+        self._view.set(keys=rows, asked=f"which {'size' if sizes else 'camera'}? 1 to {min(9, len(rows))}, or \u2191 \u2193 and Return (later: {'S' if sizes else 'c'})")
+
+    def offer_better(self, better: Sequence[str], ended: Callable[[], bool]) -> None:
+        """Offers to set what was found to be BETTER; none: says so."""
+        if not better:
+            self._say("no other settings show more than these")
+            return
+        if self._keys.answer(f"better: {', '.join(better).replace('=', ' ')}. Set that? y, n: ", re.compile("[yn]"), ended,
+                             lambda text: self._view.set(asked=text), one_key=True) == "y":
+            self._bring(*asked_for(self._config, self._camera, better, "live"))
+        self._show_settings()
+
+    def _type(self, ended: Callable[[], bool]) -> None:
+        """Asks for what a command line takes after the camera, and does that."""
+        try:
+            line = self._keys.answer("set, as sharpness=75 size=1920x1080 or a preset (Esc: nothing): ", LINE, ended,
+                                     lambda text: self._view.set(asked=text))
+            if line and line.strip():
+                whole = "=" not in line and self._camera.presets.get(line.strip())
+                self._bring(*asked_for(self._config, self._camera, [line.strip()] if whole else line.split(), "live"))
+        finally:
+            self._show_settings()
+
+    def _bring(self, camera: Camera, to: Preset | None) -> None:
+        """Brings this camera to TO; when CAMERA has its picture in another size, or turned otherwise, it is opened anew first."""
+        control = check_aim(camera, to) if to else None
+        if (camera.mode(), camera.rotate) != (self._camera.mode(), self._camera.rotate):
+            self.then = Then(camera, to)
+        elif to and control:
+            go_to(camera, control, to, clock=self._view)
 
     def _choose(self, key: str) -> bool:
         """What KEY does while the cameras are shown; False: another one is chosen."""
@@ -317,10 +373,10 @@ class Steering:
             return True
         if key in ("\r", "\n") or key.isdecimal() and 0 < int(key) <= len(self._offered):
             its = self._offered[int(key) - 1 if key.isdecimal() else self._marked]
-            if its.name != self._camera.name:
-                self.chosen = its
+            if its.name != self._camera.name or self._sizes_offered() and its.mode() != self._camera.mode():
+                self.then = Then(its)
                 return False
-        elif key not in (ESC, "c"):
+        elif key not in (ESC, "c", "S"):
             return True
         self._offered = []
         self._view.set(keys=(), asked="")
@@ -342,7 +398,7 @@ class Steering:
             self._show_settings()
             self._say(f"for film and still too: rotate = {self._rotate() or ''}".rstrip() + " in the config" if self._quarters else "as the config has it")
         elif key == "o":
-            self.chosen = self._camera.toggled()
+            self.then = Then(self._camera.toggled())
         elif key == "t":
             file = self._rec.beside("jpg")
             if self._window.keep_still(file):
@@ -391,14 +447,14 @@ class Steering:
                     self._show_presets()
                     self._say(f"saved: key {saved[0]} recalls it")
                     if saved[2].get("size") and (its := self._camera.presets.get(f"{saved[0]}")):
-                        self._recall(control, f"{its.number}")          # a size the camera cannot do shows at once
+                        self._recall(f"{its.number}")          # a size the camera cannot do shows at once
             finally:
                 self._show_settings()
         elif key in OPPOSITE:
             if (step := self._step(turned(key, -self._quarters), control.pose())).values():
                 control.correct(step)
         elif self._digit.fullmatch(key):
-            self._recall(control, key)
+            self._recall(key)
         elif self._settings and (key in (*MORE, "-", "a", "d") or key in CHOOSES.values()):
             self._change(control, key)
 
@@ -489,15 +545,10 @@ class Steering:
             return None
         return int(number), label, to_hold(self._camera, self._camera.control, tuple(HOLDS.get(word, word) for word in what.split()), there)
 
-    def _recall(self, control: Control, number: str) -> None:
+    def _recall(self, number: str) -> None:
         if preset := self._camera.presets.get(number):
-            check_aim(self._camera, preset)
-            its = self._camera.at(preset.mode)
-            if its.mode() != self._camera.mode():       # another size: the camera is opened anew
-                self.chosen, self.bring_to = its, preset
-                return
             try:
-                go_to(self._camera, control, preset, clock=self._view)
+                self._bring(self._camera.at(preset.mode), preset)
             finally:
                 self._show_settings()                   # its zoom and focus
         else:

@@ -5,6 +5,7 @@
     my-camera still                      a picture from the default camera
     my-camera film -- my-nimbie load     a film of the command, ended 2 s after it
     my-camera live                       its picture in a window, as it happens
+    my-camera obsbot size=3840x2160      the picture of the camera "obsbot", in 4K
     my-camera aim hopper                 turn to the preset "hopper"
 
 It runs on macOS and films the cameras macOS lists: USB cameras and the built-in one. It turns, zooms and sets
@@ -15,7 +16,7 @@ in the config; the only one plugged in is used without being named, and with sev
 |---|---|---|
 | OBSBOT Tiny 3 | up to 4K; 1920x1440 at 30, 1920x1080 at 120 pictures a second; on a motor | yes: [its page](OBSBOT-Tiny-3.md) |
 | Logitech Reach | 1920x1080 at 30 pictures a second, or at 60 without its own sound | yes: "Learned", below |
-| Logitech MX Brio, Master Series (960-001559) | 4K at 30, 1920x1080 at 60 pictures a second | no: known by its name only |
+| Logitech MX Brio, Master Series (960-001559) | 4K at 30, 1920x1080 at 60 pictures a second; at USB 2 only 1920x1080 at 30 | only at USB 2: "Learned", below |
 | Logitech 046D:0991, an old webcam | 1600x1200 at 5 pictures a second | yes |
 | another USB camera | as macOS picks | - |
 | INSTAR IN-8415 and its 2K+ series | its RTSP stream | no: built from its documentation |
@@ -32,30 +33,35 @@ It installs its own zsh completion, too: camera and preset names on Tab.
 
 ```
 usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
+       my-camera <camera> ...               the same as live <camera> ...
 
   list [<camera>]           each camera: there or not, what it can do, where it looks;
-                            one camera: its ranges and presets too
-  still [<camera>] [<preset>]
+                            one camera: the sizes of its picture, its ranges and presets too
+  still [<camera>] [<preset>] [<what>=<value>...]
                             one picture: <base>.jpg
-  film [<camera>] [<preset>] [--slow-mo] [--seconds N] [-- <command> [<arg>...]]
+  film [<camera>] [<preset>] [<what>=<value>...] [--slow-mo] [--seconds N]
+       [-- <command> [<arg>...]]
                             a film with sound: <base>.mp4 -- N seconds, or as long as
                             <command> runs on this terminal; one of the two is needed.
                             --slow-mo: as many pictures a second as the camera can, to be
                             played slowly; the film itself runs, and sounds, as fast as ever
-  live [<camera>] [<preset>] [--slow-mo]
-                            its picture in a window, until that is closed (q). Keys, pressed in the
-                            window or on this terminal, turn the camera, zoom, change its settings,
-                            turn the picture, save presets, film and take pictures: h shows them all.
+  live [<camera>] [<preset>] [<what>=<value>...] [--slow-mo]
+                            its picture in a window, until that is closed (q); without a camera,
+                            those there are to choose from. Keys, pressed in the window or on this
+                            terminal, turn the camera, zoom, change its settings and the size of its
+                            picture, save presets, film and take pictures: h shows them all.
                             -V: with its angles, and at each edge how far that is from its range
-  quality [<camera>...] [--try-settings]
+  quality [<camera>...] [--try-settings] [--sample]
                             how good its picture is, measured in the middle of it: fine detail,
                             noise, brightness, what is lost in white or black. Several cameras are
                             compared: let the same thing fill the middle of each. --try-settings:
                             tries focus, sharpness, backlight and contrast for about a minute, says
-                            which value shows the most detail, and leaves all as it was
-  aim [<camera>] <preset>   turn to a preset
-  aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
-                            turn, zoom or focus; what is not named stays
+                            which value shows the most detail, and leaves all as it was.
+                            --sample: keeps what is measured, for cameras that are never plugged in
+                            together
+  quality --samples         compares them: the newest sample of each camera
+  aim [<camera>] [<preset>] [<what>=<value>...]
+                            turn, zoom, focus and set it; what is not named stays
   save [<camera>] <preset> [<what>...]
                             keep how the camera is now as <preset>; a new label gets the lowest
                             free number. A preset sets what it holds and leaves all else alone:
@@ -73,6 +79,9 @@ Each has a short name and <manufacturer>.<model> (or with _), as `list` shows th
 logitech.reach. None: [my-camera] default, or the only one plugged in. `live` shows which
 there are when several are plugged in. <preset>: its number, or its label or the
 beginning of it; one with spaces in quotes.
+<what>=<value>: pan=30 tilt=-10 zoom=20 focus=28 focus=auto sharpness=75 white-balance=auto
+contrast=default, whatever the camera lets be set; for a picture size=3840x2160 or, at 60 a
+second, size=1920x1080@60, and rotate=0, 90, 180 or 270, too. It goes before the preset's.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -124,6 +133,12 @@ many pictures a second as it can: an OBSBOT Tiny 3 120, a Logitech Reach or MX B
 times; played slowly it shows what is too quick for the eye: `mpv --speed=0.25 <film>`. A Reach films without its own
 microphone then, which gives only noise; another one in `sound` is kept.
 
+**Size and settings are the same everywhere.** What the command line takes behind the camera, `still`, `film`, `live` and
+`aim` alike, the key `:` takes in `live`: a preset, and values that go before it. `list <camera>` shows the sizes the camera
+has, the key `S` offers them. `my-camera still obsbot dvd contrast=0`, `my-camera film obsbot size=1920x1080@60 --seconds 5`,
+`my-camera aim obsbot sharpness=75 white-balance=auto`. A camera keeps a setting until the next one; size and `rotate` are for
+that picture only, the config or a preset keeps them.
+
 **How good a picture is** says `quality`, measured by ffmpeg in the middle of the picture, half as wide and half as high,
 over eight pictures; nothing is kept:
 
@@ -140,6 +155,10 @@ that is much bluer than the other is pointed out: its white balance is off, or t
 `--try-settings` tries focus, sharpness, backlight and contrast one after the other, each with the best before it. A value
 that costs parts of the picture, all white or all black, does not win. Afterwards everything is as it was.
 
+Two cameras for one plug, or one place: `quality --sample obsbot`, change the camera, `quality --sample brio`, then
+`quality --samples` compares them. With `--try-settings` a sample holds the camera as it is and at its best. They lie in
+`samples/` in my-camera's state directory. Let nothing else change meanwhile, the light above all.
+
 The config is the first of these that is there: `$MY_CAMERA_CONFIG`, `--config FILE`, `my-camera.conf`
 in the site's config directory (`CONFIG_SEARCH_DIR` in the site file), `~/.my-camera.conf`,
 `/etc/my-camera.conf`, `/usr/local/etc/my-camera.conf`. Where a site keeps a common and a machine's own
@@ -154,9 +173,10 @@ otherwise; a network camera's stands there or is `instar.<its short name>`. When
 model's name means the first.
 
 **A camera without a section.** What is plugged into USB and stands in no section is there all the same; its short name
-is its model: `mx-brio`, `reach`. It is filmed in the size its model
+is `brio` or `reach`, of another one its model. It is filmed in the size its model
 is known for (`MODELS` in `picture_macos.py`; another one as macOS picks), at 30 pictures a second, with the microphone
-that has its name, and zoomed and set as far as it can be. A section with its `device` changes that:
+that has its name, and zoomed and set as far as it can be. When it does not offer that size now, the largest it offers
+is taken, and `list <camera>` says what is missing: an MX Brio has its 4K at USB 3 only. A section with its `device` changes that:
 
 ```ini
 [camera brio-60]
@@ -238,6 +258,9 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `d` | its default, as the camera has it |
 | `c` | show the cameras that are there: `1` to `9`, or cursor keys and Return, show another one in place of this one; Esc or `c` stays. With several plugged in and none named, `live` begins with it. A film under way is ended and kept |
 | `o` | slow motion on, or off again: the camera is opened anew, a film under way is ended and kept |
+| `S` | choose the size of the picture, among those the camera has, as with `c`: it is opened anew in that size |
+| `:` | type what to set, as on the command line: `sharpness=75 size=1920x1080@60`, or a preset |
+| `B` | look for the best settings, as `quality --try-settings` does: the picture closes for about a minute, comes back, and you are asked whether to set them |
 | `r` | turn the picture by a quarter, with the scene in it; it says what `rotate` keeps it so for `film` and `still`. The camera films as it is mounted: for the same scene in landscape instead of portrait, the camera itself is turned, then `r` until the scene stands upright |
 | `m` | film what is shown, without sound, until `m` again: `<base>.mp4` |
 | `t` | take a picture of what is shown: `<base>.jpg` |
@@ -293,6 +316,8 @@ $ my-camera list desk
 desk: there, OBSBOT Tiny 3 StreamCamera, 1920x1080 turned by 90: 1080x1920, 30 fps
   model     obsbot.tiny-3
   slow-mo   1080x1920, 120 fps
+  sizes     3840x2160@30, 1920x1440@30, 1920x1080@60, 1280x960@30, 1280x720@60, 640x480@30,
+    640x360@30
   looks at  pan 30 tilt 0 zoom 0 focus auto
   can       pan -130 to 130, tilt -90 to 90, zoom 0 to 100, focus 0 to 100 or auto
   presets   1 hopper: pan 30 tilt -10 zoom 0 focus auto
@@ -354,6 +379,13 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-27 14:35  #FROM:an MX Brio (046d:0944, bcdDevice 0021) plugged in at USB 2, its descriptors and its controls
+
+- Its largest size there is 1920x1080, at 30 pictures a second; at 60 it is 1600x896. macOS lists no 3840x2160 then.
+- Its settings: zoom 100 to 400 (100), pan and tilt -20 to 20 (0; it has no motor), focus 0 to 255 (auto), exposure 3 to 2047
+  (auto; by hand 156), gain 0 to 255 (0), white balance 2800 to 7500 (auto; 5000), backlight 0 or 1 (1), brightness,
+  contrast, saturation and sharpness 0 to 255 (128), flicker 50 or 60 Hz (60).
 
 ### 2026-12-27 13:05 to 13:18  #FROM:an OBSBOT Tiny 3 and a Logitech Reach over a desk, filmed while each setting was changed
 - Paper sleeves with thin handwriting, both cameras at once. The narrowest edge each can show, on the paper: the Tiny 3

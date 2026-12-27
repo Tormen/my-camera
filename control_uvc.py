@@ -88,6 +88,7 @@ class Kept:
 
 
 # In the order they are gone through; what the camera does not list is left out
+EVERYDAY: Final = 60            # pictures a second; more is slow motion's
 SETTINGS: Final = (
     Kept(ZOOM), Kept(FOCUS, AUTOFOCUS), Kept(Knob("exposure", 3, 0x04, "<I"), Knob("auto exposure", 1, 0x02, "<B"), 1),
     Kept(Knob("gain", 9, 0x04, "<H", part="picture")),
@@ -132,6 +133,22 @@ def camera_terminal(config: bytes) -> Terminal | None:
     return found
 
 
+def modes(config: bytes) -> list[str]:
+    """The sizes CONFIG, a whole USB configuration descriptor, offers, as my_camera.Camera.mode has them: the largest first, each
+    with the most pictures a second up to EVERYDAY. Compressed streams of other kinds are not among them: macOS offers those not."""
+    fastest: dict[tuple[int, int], int] = {}
+    at = 0
+    while at + 2 <= len(config) and config[at] >= 2:
+        d = config[at:at + config[at]]
+        if d[1] == 0x24 and d[2] in (0x05, 0x07) and len(d) >= 30:         # a frame, plain or as JPEG
+            rates = [round(1e7 / int.from_bytes(d[n:n + 4], "little")) for n in range(26, len(d) - 3, 4)][:d[25] or 1]
+            size = int.from_bytes(d[5:7], "little"), int.from_bytes(d[7:9], "little")
+            if everyday := [rate for rate in rates if rate <= EVERYDAY]:
+                fastest[size] = max(fastest.get(size, 0), *everyday)
+        at += len(d)
+    return [f"{width}x{height} {fastest[width, height]}" for width, height in sorted(fastest, key=lambda size: size[0] * size[1], reverse=True)]
+
+
 class Uvc:
     """One USB camera, by its vendor and product ID. The device is opened for each question and
     closed after it, so that nothing is held while a film runs."""
@@ -142,6 +159,7 @@ class Uvc:
         self._backend = backend
         self._clock = clock
         self._terminal: Terminal | None = None
+        self._modes: list[str] = []
         self._ranges: dict[Axis, Range] | None = None
         # degrees a second of a push, < 0: it lowers the number, as the pan of a Tiny 3 does; learned
         self._rate: dict[Axis, float] = {"pan": -15, "tilt": 15}
@@ -185,6 +203,11 @@ class Uvc:
         if self._usb.startswith(OBSBOT) and any(setting.name == "exposure" and setting.auto for setting in found):
             return [dataclasses.replace(setting, once="exposure is by hand") if setting.name == "gain" else setting for setting in found]
         return found
+
+    def modes(self) -> list[str]:
+        """The sizes its picture can come in, as Camera.mode has them."""
+        with self._opened():
+            return self._modes
 
     def set(self, name: str, value: float | bool) -> None:
         kept = next(kept for kept in SETTINGS if kept.knob.name == name)
@@ -290,7 +313,8 @@ class Uvc:
             handle = backend.open_device(device)
             try:
                 if self._terminal is None:
-                    self._terminal = camera_terminal(config_descriptor(backend, handle)) or Terminal(0, 0, 0)
+                    config = config_descriptor(backend, handle)
+                    self._terminal, self._modes = camera_terminal(config) or Terminal(0, 0, 0), modes(config)
                 yield Asker(backend, handle, self._terminal)
             finally:
                 backend.close_device(handle)
