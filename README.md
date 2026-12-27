@@ -16,7 +16,7 @@ in the config; the only one plugged in is used without being named, and with sev
 |---|---|---|
 | OBSBOT Tiny 3 | up to 4K; 1920x1440 at 30, 1920x1080 at 120 pictures a second; on a motor | yes: [its page](OBSBOT-Tiny-3.md) |
 | Logitech Reach | 1920x1080 at 30 pictures a second, or at 60 without its own sound | yes: "Learned", below |
-| Logitech MX Brio, Master Series (960-001559) | 4K at 30, 1920x1080 at 60 pictures a second; at USB 2 only 1920x1080 at 30 | at USB 2, not at 4K: "Learned", below |
+| Logitech MX Brio, Master Series (960-001559) | 4K at 30, 1920x1080 at 60 pictures a second; at USB 2 only 1920x1080 at 30 | yes; 4K needs a USB 3 cable: "Learned", below |
 | Logitech 046D:0991, an old webcam | 1600x1200 at 5 pictures a second | yes |
 | another USB camera | as macOS picks | - |
 | INSTAR IN-8415 and its 2K+ series | its RTSP stream | no: built from its documentation |
@@ -380,11 +380,15 @@ recording of a real one, a network camera a stand-in on this machine, built from
 
 ## Learned
 
-### 2026-12-27 22:14 to 23:06  #FROM:an MX Brio, then an OBSBOT Tiny 3, in the same place over a desk by lamp light, filmed while each setting was changed
+### 2026-12-27 22:14 to 23:42  #FROM:an MX Brio, an OBSBOT Tiny 3, and the MX Brio again, in the same place over a desk by lamp light, filmed while each setting was changed
 
 - Thin handwriting on paper, the narrowest edge each can show: the MX Brio 0.45 mm at 1920x1080 as it comes (0.38 with
-  sharpness 191), the Tiny 3 0.44 mm at 1920x1440 and 0.27 mm at 3840x2160. The MX Brio's 3840x2160 is not measured: it
-  was plugged in at USB 2. At the same size the two are alike; what makes the difference is 3840x2160.
+  sharpness 191) and 0.32 mm at 3840x2160, the Tiny 3 0.44 mm at 1920x1440 and 0.27 mm at 3840x2160.
+- **The MX Brio set by hand, at 3840x2160, shows the finest edge of all, 0.20 mm:** focus 51, sharpness 191, white balance
+  5800, exposure 160, gain 26. White paper is then neutral at 185 of 255, thin strokes 57 percent darker than it. An exposure
+  set by hand fits one light only; with it on automatic the strokes are 32 percent darker, the edge 0.22 mm.
+- **The MX Brio has 3840x2160 at USB 3 only, and the cable decides that:** one cable gave USB 2 in the hub and in the
+  computer itself, another try USB 3 at once. `list` says `missing` as long as it is at USB 2.
 - The Tiny 3 gives 3840x2160 at 30 pictures a second at USB 2 as well.
 - The MX Brio's autofocus was as good as its best by hand (51). Sharpness 255 shows no finer edge than 191, with more noise.
 - Its automatic exposure made the paper bright (230 of 255, nothing lost in white), and thin strokes only 21 percent darker
@@ -392,7 +396,7 @@ recording of a real one, a network camera a stand-in on this machine, built from
 - The Tiny 3 with backlight 0 leaves white paper dark by lamp, 102 of 255, and does not correct that. **Brightness lifts the
   paper and keeps the writing, backlight washes it out:** brightness 70 made it 175 with strokes 52 percent darker than
   the paper (55 before); backlight 4 made it 135 with 41 percent.
-- Pictures a second, measured: the MX Brio 58 (1600x896, USB 2), the Tiny 3 108 (1920x1080, asked for 120).
+- Pictures a second, measured: the MX Brio 58 (1600x896 at USB 2, 1920x1080 at USB 3), the Tiny 3 108 (1920x1080, asked for 120).
 
 ### 2026-12-27 14:35  #FROM:an MX Brio (046d:0944, bcdDevice 0021) plugged in at USB 2, its descriptors and its controls
 
