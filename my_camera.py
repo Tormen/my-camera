@@ -3410,6 +3410,22 @@ OVER_THE_HOPPER: Final = DEFAULT_CONFIG.replace("pan       = ", "pan = -80 to 80
     "tilt      = ", "tilt = -60 to 60, bottom")
 
 
+def t_live_foot(_w: World, check: Checks) -> None:
+    """2026-12-27, the contrast of a Tiny 3 set to 0, its focus chosen: the second line at the foot was as wide as the
+    window by its estimate and wider in truth, so it was broken upwards, onto the first: neither could be read."""
+    from live_view import Row, Shown, drawn
+    now = {"zoom": "0", "focus": "auto", "exposure": "auto", "gain": "19", "white balance": "auto", "backlight": "4", "brightness": "50",
+           "contrast": "0", "saturation": "50", "hue": "50", "sharpness": "50", "flicker": "off"}
+    rows = [*(Row(name[0], name, value, name == "focus") for name, value in now.items()), Row("r", "rotate", "90"), Row("T", "Text off"), Row("h", "help")]
+    for wide, most in ((540, 80), (960, 144)):
+        lines = drawn(Shown(settings=rows), wide).split("\n")
+        plain = [re.sub(r"\{[^}]*\}", "", line) for line in lines]
+        check(f"at the foot of a picture {wide} wide no line comes near its edges", len(plain) > 1 and max(map(len, plain)) <= most, plain)
+        check("...each setting stands there once, in its order", re.sub(r"\s+", " ", " ".join(plain)).strip() ==
+              re.sub(r"\s+", " ", " ".join(f"{'+/- ' if row.chosen else ''}{row.does} {row.now}" for row in rows)).strip(), plain)
+        check("...and no line is ever broken onto the one above", all("\\q2" in line for line in lines), lines)
+
+
 def t_live_angles(w: World, check: Checks) -> None:
     """2026-12-23, a Tiny 3 on its side above a DVD loader, steered by hand to pan -1 tilt -93: "hard for me:
     understand where the problematic degrees are (left right, up down ... when I look at the picture)"."""
@@ -3695,10 +3711,10 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     for key, name in (("g", "gain"), ("b", "white balance"), ("k", "backlight"), ("n", "contrast"), ("u", "saturation"), ("e", "hue"), ("p", "sharpness")):
         press(key)
         check(f"{key} chooses {name}, which stands on a background of its own", wait_for(lambda: any(name in re.sub(r"\{[^}]*\}", "", part.split("{\\3c&H000000&")[0]) for part in w.over().split("&\\bord7")[1:]), 20), w.over())
-        high.add(w.over().count("\\fs18\\bord2"))
+        high.add(w.over().count("\\fs17\\bord2"))
     press("l", "+")
     check("a setting of words goes by words", stands("flicker 50 Hz") and usb("picture 5") == 1, w.looks())
-    high.add(w.over().count("\\fs18\\bord2"))
+    high.add(w.over().count("\\fs17\\bord2"))
     check("how all is set takes three lines, whatever is chosen: \"without adding a new line\"", high == {3}, high)
     press("r")
     check("r turns the picture, and says what keeps it so", says("for film and still too: rotate = 180 in the config")
@@ -4489,7 +4505,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
     t_list, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,

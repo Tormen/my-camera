@@ -23,10 +23,11 @@ CLOSE: Final = 10                   # degrees from an end: yellow
 EDGES: Final = ("top", "right", "bottom", "left")      # clockwise: a quarter turn moves each to the next
 STRIP: Final = 6                    # lines an edge's strip is wide
 LINE: Final = 26                    # from one line of text to the next
-SMALL: Final = 18                   # the letters of the line that says how all is set, and
-WIDTH: Final = 6.5                  # about how wide one of them is
+SMALL: Final = 17                   # the letters of the line that says how all is set, and
+WIDTH: Final = 6.6                  # at most how wide one of them is, taken over a line (measured: 6.5)
 STEPS: Final = "+/-"                # the keys that change the chosen one, written before it
 GAP: Final = "   "                  # between two settings there
+EDGE: Final = 5                     # what stays free left and right of them
 
 
 def turned(edge: str, quarters: int) -> str:
@@ -82,7 +83,8 @@ def lines_of(rows: Sequence[Row], wide: int) -> list[str]:
     """ROWS beside each other, in as many lines as a picture WIDE needs."""
     lines: list[list[Row]] = [[]]
     for row in rows:
-        if lines[-1] and sum(len(f"{f'{STEPS} ' if r.chosen else ''}{r.does} {r.now}{GAP}") for r in (*lines[-1], row)) * WIDTH > wide:
+        said = GAP.join(f"{f'{STEPS} ' if r.chosen else ''}{r.does} {r.now}" for r in (*lines[-1], row))
+        if lines[-1] and len(said) * WIDTH > wide - 2 * EDGE:
             lines.append([])
         lines[-1].append(row)
     return [GAP.join(row.written() for row in line) for line in lines]
@@ -119,7 +121,8 @@ def drawn(shown: Shown, wide: int) -> str:
     elif not shown.keys:                                    # they say it too
         lines = lines_of(shown.settings, wide)
         bottom -= len(lines) * (SMALL + 4)
-        found += [f"{{\\an2\\pos({wide / 2:g},{bottom + n * (SMALL + 4):g})\\fs{SMALL}\\bord2\\shad0\\3c&H000000&\\c&H{WHITE}&}}{line}"
+        # \q2: a line that is wider all the same is cut off, and never broken onto the one above
+        found += [f"{{\\q2\\an2\\pos({wide / 2:g},{bottom + n * (SMALL + 4):g})\\fs{SMALL}\\bord2\\shad0\\3c&H000000&\\c&H{WHITE}&}}{line}"
                   for n, line in enumerate(lines, 1)]
     if shown.said:
         found.append(text(wide / 2, bottom, 2, [shown.said]))
