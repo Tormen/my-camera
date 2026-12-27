@@ -46,8 +46,8 @@ from types import FrameType, TracebackType
 from typing import Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.14"
-SCRIPT_COMMIT: Final = "d6b290bd26"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.15"
+SCRIPT_COMMIT: Final = "e1f1557f15"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
