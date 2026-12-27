@@ -111,6 +111,7 @@ class Instar:
 class InCamera(Presets):
     """Those an INSTAR keeps. It lists their numbers and names, not where they look."""
     ROOM: range | None = SLOTS
+    VIEW_ONLY: bool = True
     KEPT: str = f"in the camera itself, {SLOTS[0]} to {SLOTS[-1]}: its own page and app show the same"
 
     def __init__(self, camera: Instar) -> None:

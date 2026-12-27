@@ -23,8 +23,8 @@ from my_camera import OUT, Err, program, write_atomic
 ESC: Final = "\x1b"
 # mpv's name of a key -> what a terminal's key is called here (live_keys): a cursor key by the edge it is for
 NAMED: Final = {"UP": "top", "DOWN": "bottom", "LEFT": "left", "RIGHT": "right", "ENTER": "\r", "KP_ENTER": "\r", "ESC": ESC,
-                "BS": "\x7f", "KP_ADD": "+", "KP_SUBTRACT": "-", **{f"KP{n}": f"{n}" for n in range(10)}}
-PLAIN: Final = string.ascii_letters + string.digits + "+-=_.?"
+                "BS": "\x7f", "KP_ADD": "+", "KP_SUBTRACT": "-", "SPACE": " ", "SHARP": "#", **{f"KP{n}": f"{n}" for n in range(10)}}
+PLAIN: Final = string.ascii_letters + string.digits + "+-=_.?,:()[]&@/*\u00e4\u00f6\u00fc\u00c4\u00d6\u00dc\u00df"        # not what mpv takes for a quote
 HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTRACT"}      # go on while they are held down
 CLOSES_IN: Final = 2.0          # seconds a window gets to close
 ANSWERS_IN: Final = 6.0         # ...and to do what it is told: a large picture takes a second or two to write

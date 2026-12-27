@@ -141,6 +141,11 @@ class MacPicture:
         width, _, height = self._size.partition("x")
         return About(self._device, (int(width), int(height)) if height else None, self._framerate, self._model)
 
+    def at(self, size: str, framerate: str) -> MacPicture:
+        its = copy.copy(self)
+        its._size, its._framerate = size, framerate
+        return its
+
     def slow_mo(self) -> MacPicture | None:
         """It at its fastest, to be played slowly; None: not known for this one."""
         known = next((its for model, its in FASTEST.items() if self._device.startswith(model)), None)

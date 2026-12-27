@@ -81,8 +81,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
-  save [<camera>] <preset>  keep where the camera looks now as <preset>; a new label gets
-                            the lowest free number
+  save [<camera>] <preset> [<what>...]
+                            keep how the camera is now as <preset>; a new label gets the lowest
+                            free number. A preset sets what it holds and leaves all else alone:
+                            all, view (where it looks), picture (how that is set, and its size),
+                            or single ones, as they are now or as given: pan tilt sharpness=75
+                            size=3840x2160. None: all; for one that is there, what it held
 
   -Q  errors and warnings only   -V  more detail   -D  each command run, and FILE as its log
   --create-config [FILE]    the default config, on stdout or into a new FILE
@@ -92,7 +96,8 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
 <camera>: a [camera <name>] section of the config, or one plugged into USB that has none.
 Each has a short name and <manufacturer>.<model> (or with _), as `list` shows them: reach,
 logitech.reach. None: [my-camera] default, or the only one plugged in. `live` shows which
-there are when several are plugged in. <preset>: its number, or its label.
+there are when several are plugged in. <preset>: its number, or its label or the
+beginning of it; one with spaces in quotes.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -204,6 +209,28 @@ class Setting:
         """How it stands, in a word."""
         return "auto" if self.auto else self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
 
+    @property
+    def kept(self) -> Value:
+        """How it stands, for a preset: "auto", one of its words, or its value."""
+        return self.now if self.auto or 0 <= self.value < len(self.words) else self.value
+
+    def read(self, said: Value) -> float | bool:
+        """What `set` takes for SAID, a value as `kept` or as it is typed; ValueError: it has no such one."""
+        words = [word.replace(" ", "-") for word in self.words]
+        if str(said).replace(" ", "-") in words:
+            return float(words.index(str(said).replace(" ", "-")))
+        if said == "auto" and self.auto is not None:
+            return True
+        if not re.fullmatch(r"-?\d+(\.\d+)?", str(said)) or not self.low <= float(said) <= self.high:
+            raise ValueError(f"{self.name} takes " + (", ".join(words) or f"{number(self.low)} to {number(self.high)}")
+                             + (" or auto" if self.auto is not None else ""))
+        return float(said)
+
+    def put_to(self, said: str) -> Setting:
+        """It as it will be once it is set to SAID."""
+        value = self.read(said)
+        return dataclasses.replace(self, auto=True) if value is True else dataclasses.replace(self, value=value, auto=None if self.auto is None else False)
+
     def __str__(self) -> str:
         return f"{self.name} {self.now}" + ("" if self.words or self.auto or self.once else f" ({number(self.low)} to {number(self.high)})")
 
@@ -239,6 +266,13 @@ class SlowMo(Protocol):
     """A picture that can be taken faster, too."""
     def slow_mo(self) -> Picture | None:
         """It at its fastest; None: this camera has nothing faster."""
+        ...
+
+
+class AnySize(Protocol):
+    """A picture whose size and rate can be chosen."""
+    def at(self, size: str, framerate: str) -> Picture:
+        """It at SIZE, WIDTHxHEIGHT, and with FRAMERATE pictures a second, "": as many as the camera picks."""
         ...
 
 
@@ -519,6 +553,8 @@ def make_state(site: Site) -> Path:
 # =========================================================================
 
 NAME: Final = re.compile(r"\w[\w.-]*")
+LABEL: Final = re.compile(r"\w[^\x00-\x1f\x7f=]*")        # a preset's; = would make it an axis to aim at
+SIZE: Final = re.compile(r"[1-9]\d*x[1-9]\d*")
 MODEL: Final = re.compile(r"[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9_.-]*")      # <manufacturer>.<model>
 TRANSPOSE: Final[dict[str, tuple[str, ...]]] = {     # [camera] rotate, clockwise -> ffmpeg's arguments
     "": (), "90": ("-vf", "transpose=1"), "180": ("-vf", "hflip,vflip"), "270": ("-vf", "transpose=2")}
@@ -590,6 +626,22 @@ class Camera:
         if self.other is None:
             raise Err("099", f"{self.name}: it films no faster than it does", 1, f"slow-mo in [camera {self.name}] says how, where it can")
         return dataclasses.replace(self, picture=self.other, other=self.picture, slow_mo=not self.slow_mo)
+
+    def mode(self) -> str:
+        """The size its picture comes in, not turned, and how many a second, for a preset; "": the camera picks."""
+        about = self.picture.about()
+        return " ".join(filter(None, ("x".join(map(str, about.size)), about.framerate))) if about.size else ""
+
+    def at(self, mode: str) -> Camera:
+        """It with its picture in MODE, one that `mode` gave; "": as it is."""
+        everyday = self.toggled() if self.slow_mo else self
+        for its in (self, everyday, *([everyday.toggled()] if everyday.other else [])):
+            if mode in ("", its.mode()):
+                return its
+        if not hasattr(self.picture, "at"):
+            raise Err("106", f"{self.name}: the size of its picture cannot be chosen", 2)
+        size, _, framerate = mode.partition(" ")
+        return dataclasses.replace(everyday, picture=cast(AnySize, everyday.picture).at(size, framerate))
 
     def ranges(self) -> dict[Axis, Range]:
         """What it can do, asked of the camera."""
@@ -904,19 +956,33 @@ def look_text(pose: Pose, ranges: Mapping[Axis, Range]) -> str:
 
 @dataclass(frozen=True)
 class Preset:
-    """A view kept under a number, with a label or without one ("")."""
+    """What is kept of a camera under a number, with a label or without one (""). It sets what it holds, and leaves all else
+    as it is. 0 is the number of none: a place typed."""
     number: int
     label: str
     pose: Pose                  # what turns the camera to it: its angles, or the preset the camera keeps
+    settings: Mapping[str, Value] = field(default_factory=dict[str, Value])     # zoom and focus not among them
+    mode: str = ""              # its picture's, as Camera.mode has it
 
     def __str__(self) -> str:
-        return f"{self.number} {self.label}".rstrip()
+        return f"{self.number or ''} {self.label}".strip()
+
+    def names(self) -> list[str]:
+        """What it holds, by name."""
+        return [*self.pose.values(), *self.settings, *(["size"] if self.mode else [])]
+
+    def text(self, ranges: Mapping[Axis, Range]) -> str:
+        """What it holds, in words."""
+        size, _, framerate = self.mode.partition(" ")
+        return "; ".join(filter(None, (view_text(self.pose, ranges), ", ".join(f"{name} {number(value)}" for name, value in self.settings.items()),
+                                       size + (f" at {framerate} fps" if framerate else ""))))
 
 
 class Presets(Protocol):
     """One camera's presets, whoever keeps them."""
     KEPT: str = ""              # where, for the reader of `list`; "": by my-camera
     ROOM: range | None = None   # the numbers there are; None: any
+    VIEW_ONLY: bool = False     # they hold where the camera looks, and nothing of how its picture is set
 
     def all(self) -> list[Preset]:
         """By their numbers."""
@@ -932,6 +998,10 @@ class Presets(Protocol):
         there = self.all() if name else []
         return next((p for said in ([str(p.number) for p in there], [p.label.lower() for p in there])
                      for p, called in zip(there, said) if called == name.lower()), None)
+
+    def begun(self, name: str) -> list[Preset]:
+        """Those whose label begins with NAME, for one that is too long to be typed."""
+        return [preset for preset in self.all() if name and preset.label.lower().startswith(name.lower())]
 
     def free(self) -> int:
         """The lowest number none has."""
@@ -957,7 +1027,11 @@ class OwnPresets(Presets):
             if file.suffix == ".json":
                 try:
                     values = cast("dict[str, object]", json.loads(file.read_text()))
-                    found.append(Preset(int(file.stem), str(values.pop("label")), pose_from(values)))
+                    label, mode, settings = str(values.pop("label")), str(values.pop("size", "")), cast("dict[str, object]", values.pop("settings", {}))
+                    held = {name: value for name, value in settings.items() if isinstance(value, (int, float, str))}
+                    if held.keys() != settings.keys():
+                        raise ValueError("each of its settings is a number or a word")
+                    found.append(Preset(int(file.stem), label, pose_from(values), held, mode))
                 except (ValueError, AttributeError, KeyError, TypeError) as e:
                     raise Err("036", f"{file} is no preset: {e}", 1, "correct it, or remove it and save the view again") from e
         return sorted(found, key=lambda preset: preset.number)
@@ -965,7 +1039,8 @@ class OwnPresets(Presets):
     def save(self, preset: Preset) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
         write_atomic(self.folder / f"{preset.number}.json",
-                     json.dumps({"label": preset.label, **preset.pose.values()}) + "\n", 0o600)
+                     json.dumps({"label": preset.label, **preset.pose.values(), **({"settings": dict(preset.settings)} if preset.settings else {}),
+                                 **({"size": preset.mode} if preset.mode else {})}) + "\n", 0o600)
 
 
 # =========================================================================
@@ -1027,19 +1102,19 @@ def arrive(control: Control, to: Pose, clock: Clock = time) -> Look:
         corrections += 1
 
 
-def check_aim(camera: Camera, to: Pose, preset: str) -> Control:
-    """What turns CAMERA, once it is known to be able to look at TO: asked of the camera. A PRESET is a view
+def check_aim(camera: Camera, to: Preset) -> Control:
+    """What turns CAMERA, once it is known to be able to look where TO does: asked of the camera. A preset is a view
     it had, so its motor gets there, also past the end it reports: the Tiny 3 says -90 and goes on."""
     if camera.control is None:
         raise Err("037", f"{camera.name} cannot turn", 2, f"[camera {camera.name}] control names nothing that turns it")
     can = camera.ranges()
-    for axis, value in only(to, TYPED).values().items():
+    for axis, value in only(to.pose, TYPED).values().items():
         if axis not in can:
             raise Err("021", f"{camera.name} cannot {axis} [it reports: {' '.join(can) or 'nothing to set'}]", 2)
         if isinstance(value, str):                      # auto
             if not can[axis].auto:
                 raise Err("038", f"{camera.name} cannot focus by itself [as it reports]", 2)
-        elif not preset and not can[axis].low <= value <= can[axis].high:
+        elif not to.number and not can[axis].low <= value <= can[axis].high:
             raise Err("022", f"{camera.name}: {axis} {number(value)} is outside {range_text(can[axis])} [as it reports]", 2)
     return camera.control
 
@@ -1048,9 +1123,9 @@ def check_label(config: Config, presets: Presets, number: int, label: str) -> No
     """The preset NUMBER can have LABEL: whoever types that then means it, and nothing else."""
     if not label:
         return
-    if not NAME.fullmatch(label) or label.isdecimal():
-        raise Err("056", f"save: {label}: a preset is a number from 1 on, or a label of letters, digits, _ . -, not of "
-                         "digits alone", 2)
+    if not LABEL.fullmatch(label) or label.isdecimal():
+        raise Err("056", f"save: {label}: a preset is a number from 1 on, or a label that begins with a letter or a digit, has no = "
+                         "in it, and is not digits alone", 2)
     if config.camera(label):
         raise Err("059", f"save: {label} is a camera: a preset takes another label", 2, config.names())
     if (other := presets.get(label)) and other.number != number:
@@ -1058,8 +1133,56 @@ def check_label(config: Config, presets: Presets, number: int, label: str) -> No
                   f"presets: {presets.names()}")
 
 
-def save_view(camera: Camera, control: Control, number: int, label: str, clock: Clock = time) -> None:
-    """Keeps where CAMERA looks once it stands still as the preset NUMBER with LABEL, and says so."""
+GROUPS: Final = {"all": "where it looks, and how its picture is set", "view": "only where it looks: pan, tilt, zoom, focus",
+                 "picture": "only how its picture is set, and its size"}
+
+
+def to_hold(camera: Camera, control: Control, words: Sequence[str], was: Preset | None) -> dict[str, str]:
+    """What a preset of CAMERA is to hold, by name, with the value WORDS give it, "": as it is now. A word is a name,
+    <name>=<value> or one of GROUPS. None at all: what the preset it was held, else everything."""
+    if camera.presets.VIEW_ONLY:
+        if words not in ((), ("view",)):
+            raise Err("107", f"save: {camera.name} keeps where it looks, and nothing else", 2, camera.presets.KEPT)
+        return {}
+    view = [axis for axis in TYPED if axis in camera.ranges()]
+    settings = control.settings()
+    picture = [s.name for s in settings if s.name not in TYPED and not s.once] + (["size"] if hasattr(camera.picture, "at") else [])
+    groups = {"all": [*view, *picture], "view": view, "picture": picture}
+    if not words:
+        return {name: "" for name in groups["all"] if not was or name in was.names()}
+    found: dict[str, str] = {}
+    for word in words:
+        name, given, value = word.partition("=")
+        name = name.replace("-", " ").lower()
+        if name in groups and not given:
+            found = dict.fromkeys(groups[name], "") | found
+        elif name in groups["all"] and bool(given) == bool(value):
+            found[name] = value
+        else:
+            once = next((f"{s.name}: once {s.once}" for s in settings if s.name == name and s.once), "")
+            raise Err("108", f"save: {word}: {once or 'nothing a preset holds'}", 2, f"{', '.join(GROUPS)}, or one or more of "
+                      f"{', '.join(n.replace(' ', '-') for n in groups['all'])}, each alone or with =<value>",
+                      "a label with spaces stands in quotes")
+    if (size := found.get("size")) and not SIZE.fullmatch(size):
+        raise Err("109", f"save: size={size}: it takes WIDTHxHEIGHT, as the camera sends it, not turned", 2)
+    return found
+
+
+def as_saved(camera: Camera, hold: Mapping[str, str], now: Pose, settings: Sequence[Setting], was: Preset | None) -> Preset:
+    """What HOLD names, of CAMERA as it is NOW and with its SETTINGS, or with the value HOLD gives; under no number yet."""
+    typed = {axis: hold[axis] for axis in TYPED if hold.get(axis)}
+    look = only(kept(was.pose, now) if was else now, [axis for axis in TYPED if axis in hold])
+    try:
+        asked = Preset(0, "", pose_from(typed))
+        found = {s.name: (s.put_to(hold[s.name]) if hold[s.name] else s).kept for s in settings if s.name in hold and s.name not in TYPED}
+    except ValueError as e:
+        raise Err("110", f"save: {e}", 2) from e
+    check_aim(camera, asked)
+    return Preset(0, "", dataclasses.replace(look, **asked.pose.values()), found, camera.mode() if "size" in hold else "")
+
+
+def save_view(camera: Camera, control: Control, number: int, label: str, hold: Mapping[str, str], clock: Clock = time) -> None:
+    """Keeps what HOLD names of CAMERA, once it stands still, as the preset NUMBER with LABEL, and says so."""
     OUT.phase, can, room = f"while {camera.name} came to rest: nothing was saved", camera.ranges(), camera.presets.ROOM
     if room and number not in room:
         raise Err("090", f"{camera.name} keeps presets {room[0]} to {room[-1]} only: nothing was saved", 2,
@@ -1070,14 +1193,42 @@ def save_view(camera: Camera, control: Control, number: int, label: str, clock: 
     if not look.pose.values():
         raise Err("058", f"{camera.name} cannot say where it looks: there is nothing to save")
     was = camera.presets.get(str(number))
-    now = Preset(number, label, kept(was.pose, look.pose) if was else look.pose)
+    its = Preset(0, "", kept(was.pose, look.pose) if was else look.pose) if camera.presets.VIEW_ONLY else (
+        as_saved(camera, hold, look.pose, control.settings(), was))
+    now = dataclasses.replace(its, number=number, label=label)
+    if size := hold.get("size"):
+        now = dataclasses.replace(now, mode=f"{size} {camera.picture.about().framerate}".strip())
     camera.presets.save(now)
-    before = ": ".join(filter(None, (was.label, view_text(was.pose, can)))) or "without a label" if was else ""
-    OUT.say(f"  {camera.name}: preset {now} = {view_text(now.pose, can)}" + (f" (was: {before})" if was else ""))
+    before = ": ".join(filter(None, (was.label, was.text(can)))) or "without a label" if was else ""
+    OUT.say(f"  {camera.name}: preset {now} = {now.text(can)}" + (f" (was: {before})" if was else ""))
 
 
 def range_text(r: Range) -> str:
     return f"{number(r.low)} to {number(r.high)}" + (f" {r.unit}" if r.unit else "") + (" or auto" if r.auto else "")
+
+
+def go_to(camera: Camera, control: Control, to: Preset, *undone: str, clock: Clock = time) -> Pose:
+    """Turns CAMERA to TO by what check_aim gave, and sets what else TO holds: where it then looks. Not there: `turn`'s error,
+    with what stays UNDONE; a setting the camera does not take is a WARNING."""
+    pose = turn(camera, control, to.pose, str(to), *undone, clock=clock) if to.pose.values() else steady(camera)
+    if not to.settings:
+        return pose
+    OUT.phase = f"while {camera.name} was set as preset {to} has it"
+    before = {setting.name: setting for setting in control.settings()}
+    for name, value in to.settings.items():
+        if (its := before.get(name)) and its.kept != value:
+            with contextlib.suppress(ValueError):       # said below: it stays as it is
+                control.set(name, its.read(value))
+    now = {setting.name: setting.kept for setting in control.settings()}
+    if changed := [f"{name} {number(its.kept)} -> {number(now[name])}" for name, its in before.items()
+                   if name in to.settings and now.get(name, its.kept) != its.kept]:
+        OUT.say(f"  {camera.name}: {', '.join(changed)} (preset {to}) [read back]")
+    else:
+        OUT.say(f"  {camera.name}: its picture was set so already (preset {to})")
+    if other := [f"{name} {number(now[name]) if name in now else 'is not there'}, not {number(value)}"
+                 for name, value in to.settings.items() if now.get(name) != value]:
+        OUT.warn(f"{camera.name}: not all is as preset {to} has it: {'; '.join(other)}", control.others())
+    return pose
 
 
 def turn(camera: Camera, control: Control, to: Pose, preset: str, *undone: str, clock: Clock = time) -> Pose:
@@ -1454,8 +1605,7 @@ class Recording:
 class Take:
     """What to record: a still, or a film of SECONDS, or of a COMMAND's run."""
     camera: Camera
-    preset: str = ""
-    to: Pose | None = None      # the preset's pose
+    to: Preset | None = None
     seconds: int = 0
     command: tuple[str, ...] = ()
 
@@ -1532,13 +1682,13 @@ def record(take: Take, site: Site, films: Path | None) -> int:
     if take.command and not shutil.which(take.command[0]):
         raise Err("043", f"film: there is no command {take.command[0]}", 127)
     ready = opening(camera, site, films, "still" if still else "film")
-    turning = check_aim(camera, take.to, take.preset) if take.to else None
+    turning = check_aim(camera, take.to) if take.to else None
     what = f"`{shlex.join(take.command)}`"
     with ready as rec:
         rec.wait_first_picture()
         if take.to and turning:
-            began = turn(camera, turning, take.to, take.preset,
-                         f"{what} was not started" if take.command else "nothing was taken")
+            began = go_to(camera, turning, take.to,
+                          f"{what} was not started" if take.command else "nothing was taken")
         else:
             began = steady(camera)
         OUT.phase = f"while {name} was {'taking the still' if still else 'filming'}: nothing was kept"
@@ -1571,26 +1721,26 @@ def record(take: Take, site: Site, films: Path | None) -> int:
     return rc
 
 
-def live(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None, choose: bool) -> int:
+def live(config: Config, site: Site, camera: Camera, to: Preset | None, choose: bool) -> int:
     """Shows CAMERA's picture in a window, or that of another one chosen there, until it is closed. CHOOSE: which cameras
     there are lies over the first picture."""
-    chosen = live_one(config, site, camera, preset, to, choose)
+    chosen = live_one(config, site, camera, to, choose)
     while chosen:
-        chosen = live_one(with_plugged(config), site, chosen, "", None, False)
+        chosen = live_one(with_plugged(config), site, *chosen, False)
     return 0
 
 
-def live_one(config: Config, site: Site, camera: Camera, preset: str, to: Pose | None, choose: bool) -> Camera | None:
-    """Shows CAMERA's picture in a window until that is closed, turning it to PRESET's pose first. Keys pressed in the
+def live_one(config: Config, site: Site, camera: Camera, to: Preset | None, choose: bool) -> tuple[Camera, Preset | None] | None:
+    """Shows CAMERA's picture in a window until that is closed, bringing it to the preset TO first. Keys pressed in the
     window, and on a terminal there too, steer the camera and keep pictures. -V: with its angles. CHOOSE: the cameras to choose
-    from are shown from the start. Gives the one that was chosen in its place, if any."""
+    from are shown from the start. Gives the one that was chosen in its place, if any, and the preset for that."""
     from live_keys import Steering, terminal
     from live_view import View
     from live_window import Window
     name = camera.name
     program("mpv")                                      # before the camera is opened
     ready = opening(camera, site, config.films, "live")
-    turning = check_aim(camera, to, preset) if to else None
+    turning = check_aim(camera, to) if to else None
     try:
         ranges = camera.shown_ranges()
     except Err as e:                                    # the picture may come all the same
@@ -1616,7 +1766,7 @@ def live_one(config: Config, site: Site, camera: Camera, preset: str, to: Pose |
         if not rec.wait_first_picture(left):
             return None
         if to and turning:
-            turn(camera, turning, to, preset, "its window was closed again", clock=view)
+            go_to(camera, turning, to, "its window was closed again", clock=view)
         OUT.say(f"  {name}: live, until its window is closed (q)")
         with Steering(terminal(), config, camera, ranges, view, window, rec) as steering:
             if choose:
@@ -1630,7 +1780,7 @@ def live_one(config: Config, site: Site, camera: Camera, preset: str, to: Pose |
                     rc, why = rec.why_ended()
                     raise Err("076", f"{name}: the live picture ended (ffmpeg [{rc}])", 1, why)
                 if not steering.next(closed):
-                    return steering.chosen
+                    return (steering.chosen, steering.bring_to) if steering.chosen else None
 
 
 # =========================================================================
@@ -1663,13 +1813,18 @@ def pick(config: Config, words: Sequence[str]) -> tuple[Camera, tuple[str, ...]]
     return config.default, tuple(words)
 
 
-def preset_named(config: Config, camera: Camera, name: str) -> tuple[str, Pose]:
-    """CAMERA's preset NAME, its number or its label: what it is called, and its view."""
+def preset_named(config: Config, camera: Camera, name: str) -> Preset:
+    """CAMERA's preset NAME: its number, its label, or what one label alone begins with."""
     found = camera.presets.get(name)
     if found is None:
+        begun = camera.presets.begun(name)
+        if len(begun) == 1:
+            return begun[0]
+        if begun:
+            raise Err("111", f"{name}: {len(begun)} presets of {camera.name} begin so", 2, ", ".join(map(str, begun)))
         raise Err("048", f"{name}: no camera, and no preset of {camera.name}", 2, config.names(),
                   f"presets of {camera.name}: {camera.presets.names()}")
-    return str(found), found.pose
+    return found
 
 
 @dataclass(frozen=True)
@@ -1756,9 +1911,9 @@ def list_one(r: Report, presets: Sequence[Preset] | None) -> None:
         return
     if not presets:
         if camera.control and (r.absent or r.trouble or r.ranges):
-            OUT.say(f"  presets   none: {SCRIPT_NAME} save {camera.name} <preset> keeps where it looks")
+            OUT.say(f"  presets   none: {SCRIPT_NAME} save {camera.name} <preset> keeps how it is now")
         return
-    lines = [": ".join(filter(None, (str(preset), view_text(preset.pose, r.ranges)))) for preset in presets]
+    lines = [": ".join(filter(None, (str(preset), preset.text(r.ranges)))) for preset in presets]
     for lead, line in itertools.zip_longest(("presets",), [*filter(None, [camera.presets.KEPT]), *lines], fillvalue=""):
         OUT.say(f"  {lead:8}  {line}")
 
@@ -1773,12 +1928,13 @@ def cmd_take(config: Config, site: Site, call: Call) -> int:
     camera, rest = pick(config, call.words)
     if len(rest) > 1:
         raise Err("050", f"{call.verb}: {rest[1]}: one camera and one preset at most", 2, config.names())
-    preset, to = preset_named(config, camera, rest[0]) if rest else ("", None)
-    if call.slow_mo:
+    to = preset_named(config, camera, rest[0]) if rest else None
+    camera = camera.at(to.mode if to else "")
+    if call.slow_mo and not camera.slow_mo:
         camera = camera.toggled()
     if call.verb == "live":
-        return live(config, site, camera, preset, to, choose)
-    return record(Take(camera, preset, to, call.seconds, call.command), site, config.films)
+        return live(config, site, camera, to, choose)
+    return record(Take(camera, to, call.seconds, call.command), site, config.films)
 
 
 def cmd_quality(config: Config, site: Site, call: Call) -> int:
@@ -1818,38 +1974,44 @@ def cmd_aim(config: Config, site: Site, call: Call) -> int:
         raise Err("052", f"aim: {' '.join(rest)}: a preset, or each axis once", 2)
     if pairs:
         try:
-            preset, to = "", pose_from({axis: value for axis, _, value in pairs})
+            to = Preset(0, "", pose_from({axis: value for axis, _, value in pairs}))
         except ValueError as e:
             raise Err("053", f"aim: {e}", 2) from e
     elif len(rest) == 1:
-        preset, to = preset_named(config, camera, rest[0])
+        to = preset_named(config, camera, rest[0])
     else:
         raise Err("054", f"aim: {rest[1]}: one camera and one preset at most", 2, config.names(),
                   *(f"an angle is one word: {axis}={value}" for axis, value in zip(rest, rest[1:]) if axis in TYPED))
-    control = check_aim(camera, to, preset)
+    control = check_aim(camera, to)
     with opening(camera, site, config.films) as rec:
         rec.wait_first_picture()
-        turn(camera, control, to, preset)
+        go_to(camera, control, to)
+    if to.mode:
+        OUT.say(f"  {camera.name}: its size, {to.mode.partition(' ')[0]}, is for the still, film or live picture that names the preset")
     return 0
 
 
 def cmd_save(config: Config, site: Site, call: Call) -> int:
-    """`save`: where the camera looks now, under a number or a label. One that is there keeps its other name."""
+    """`save`: how the camera is now, or some of it, under a number or a label. One that is there keeps its other name."""
     camera, rest = pick(config, call.words)
-    if len(rest) != 1:
-        raise Err("055", "save: one number or label for where the camera looks now: save [<camera>] <preset>", 2)
+    if not rest:
+        raise Err("055", "save: a number or a label is needed: save [<camera>] <preset> [<what>...]", 2)
     if there := camera.presets.get(rest[0]):
         number, label = there.number, there.label
     elif re.fullmatch("[1-9][0-9]*", rest[0]):
         number, label = int(rest[0]), ""
     else:
-        number, label = camera.presets.free(), rest[0]
+        number, label = camera.presets.free(), rest[0].strip()
         check_label(config, camera.presets, number, label)
-    if camera.control is None or not camera.ranges():
+    control = camera.control
+    if control is None or not camera.ranges():
         raise Err("057", f"{camera.name} cannot turn, zoom or focus: there is nothing to save", 2)
+    hold = to_hold(camera, control, rest[1:], there)
+    if size := hold.get("size"):                        # opened so: what the camera cannot do is not saved
+        camera = camera.at(f"{size} {camera.picture.about().framerate}".strip())
     with opening(camera, site, config.films) as rec:
         rec.wait_first_picture()
-        save_view(camera, camera.control, number, label)
+        save_view(camera, control, number, label, hold)
     return 0
 
 
@@ -1907,7 +2069,7 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
         return ["list:each camera, what it can do, where it looks", "still:one picture",
                 "film:a film of N seconds, or of a command", "live:the picture in a window",
                 "quality:how good its picture is, and with which settings", "aim:turn, zoom or focus",
-                "save:keep where the camera looks as a preset", "-Q:errors only", "-V:more detail",
+                "save:keep how the camera is now as a preset", "-Q:errors only", "-V:more detail",
                 "-D:each command run", "--config:this config file", "--create-config:the default config",
                 "--run-tests:the tests", "--version:the version", "-h:the usage"]
     verb, *rest = typed
@@ -1923,6 +2085,10 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
         return [f for f in found if ":camera " in f] + [
             f"{c.name}:camera {c.model}" for c in (config.cameras if config and rest else ()) if c.name not in rest] + [
             "--try-settings:which values show the most detail"]
+    if verb == "save" and camera and camera.control and rest[1 if named else 0:]:
+        from live_keys import CHOOSES
+        names = [*TYPED, *(name.replace(" ", "-") for name in CHOOSES if name not in TYPED), "size"]
+        found += [f"{name}:{what}" for name, what in GROUPS.items()] + [f"{name}:{name} as it is now, or {name}=<value>" for name in names]
     if verb == "aim":
         used = {word.partition("=")[0] for word in rest}
         found += [f"{axis}=:{axis} to a number" + (", or auto" if axis == "focus" else "")
@@ -3758,7 +3924,7 @@ class Terminal:
 
 
 def t_keys(w: World, check: Checks) -> None:
-    from live_keys import NAME as FITS, Keys
+    from live_keys import LABEL as FITS, Keys
     from live_window import Window
     master, own = pty.openpty()
     shown: list[str] = []
@@ -3777,7 +3943,7 @@ def t_keys(w: World, check: Checks) -> None:
         check("...so is a + held down, and a cursor key after it is another", (seen := pressed("+" * 40 + "\x1b[A-")) == ["+", "top", "-"], seen)
         check("each other key counts as often as it is pressed", (seen := pressed("11q")) == ["1", "1", "q"], seen)
         check("a letter of two bytes is one", (seen := pressed("\u00e9")) == ["\u00e9"], seen)
-        for typed, wanted in (("ho/ p\x7fpper\r", "hopper"), ("\r", ""), ("x\x7f\x7f\r", ""), ("ab\x1b", None), ("a\x1b[Ab\n", "ab"), ("a--b\r", "a--b")):
+        for typed, wanted in (("ho=\x01 p\x7fpper\r", "ho pper"), ("\r", ""), ("x\x7f\x7f\r", ""), ("ab\x1b", None), ("a\x1b[Ab\n", "ab"), ("a--b\r", "a--b")):
             os.write(master, typed.encode())
             with contextlib.redirect_stdout(io.StringIO()):
                 seen = keys.answer("", FITS, lambda: False, shown.append)
@@ -3796,10 +3962,10 @@ def t_live_keys(w: World, check: Checks) -> None:
     w.usb_is(usb_state(0, -93))
     t = Terminal(w, "-V", "live")
     check("it says its keys, and the presets", t.shows("keys, in its window or on this terminal: h shows them all, q closes it presets: none"), t.seen())
-    t.type("s1hopper\r")
+    t.type("s1hopper\rv\r")
     check("s, a number and a label save the view, past the range too", t.shows(
-        "save this view as 1 to 9 (Esc: do not save): 1 its label: letters, digits, _ . - (Return: none, Esc: do not save): "
-        "hopper desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto presets: key 1: hopper saved: key 1 recalls it"), t.seen())
+        "save as 1 to 9 (Esc: do not save): 1 its label (Return: none, Esc: do not save): hopper it sets a all, v view, "
+        "p picture, or names: pan sharpness=75 (Return: all, Esc: do not save): v desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto presets: key 1: hopper saved: key 1 recalls it"), t.seen())
     for key, axis, way in (("D", "pan", -1), ("C", "pan", 1), ("B", "tilt", 1), ("A", "tilt", -1)):
         was = w.looks()[axis]
         t.type(f"\x1b[{key}")
@@ -3820,16 +3986,18 @@ def t_live_keys(w: World, check: Checks) -> None:
     check("Esc at the label: nothing is saved", t.shows("wall nothing was saved") and w.presets() == ["1 hopper"], t.seen())
     t.type("s\x1b")
     check("...at the number too", t.shows("(Esc: do not save): nothing was saved") and w.presets() == ["1 hopper"], t.seen())
-    t.type("s2\r")
+    t.type("s2\rv\r")
     check("Return alone: no label", t.shows("presets: key 1: hopper, key 2: a view without a label") and w.presets() == ["1 hopper", "2"], t.seen())
     check("the picture shows them as well", wait_for(lambda: "\\Nkey 2: a view without a label" in w.over(), 20), w.over())
     for typed, wanted in (("s3hopper\r", "WARNING: save: hopper is the label of preset 1: nothing was saved"),
                           ("s3desk\r", "WARNING: save: desk is a camera"), ("s312\r", "WARNING: save: 12: a preset is a number"),
-                          ("5", "there is no preset 5: s and 5 save the view as that")):
+                          ("s3x\r\x1b", "x it sets a all, v view, p picture, or names: pan sharpness=75 (Return: all, Esc: do not save): nothing was saved"),
+                          ("s3x\rglow\r", "WARNING: save: glow: nothing a preset holds"),
+                          ("5", "there is no preset 5: s and 5 save one")):
         t.type(typed)
         check(f"typed {typed!r}: {wanted}", t.shows(wanted) and w.presets() == ["1 hopper", "2"], t.seen())
-    t.type("s1\r")
-    check("a save over one says so before and after", t.shows("its label, in place of 1 hopper: letters") and t.shows(
+    t.type("s1\r\r")
+    check("a save over one says so before and after", t.shows("its label, in place of 1 hopper (Return") and t.shows("(Return: what it did,") and t.shows(
         "desk: preset 1 = pan ") and t.shows("(was: hopper: pan 0 tilt -93 zoom 0 focus auto)"), t.seen())
     check("what went wrong last stood over the picture, until the next key", "there is no preset" not in w.over(), w.over())
     t.type("q")
@@ -3972,9 +4140,9 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     check("...and m again ends that: an .mp4, turned as the picture was seen", says("film kept: ") and wait_for(lambda: bool(w.film("mp4")), 20)
           and "-display_rotation:v:0 -90 -i" in w.calls(), (w.films(), w.calls()))
     press("s")
-    check("s asks in the window too", says("save this view as 1 to 9"), w.over())
-    press("1", "d", "e", "s", "k", "2", "ENTER")
-    check("...and takes the answer there", says("saved: key 1 recalls it") and w.presets() == ["1 desk2"], (w.presets(), w.over()))
+    check("s asks in the window too", says("save as 1 to 9"), w.over())
+    press("1", "d", "e", "s", "k", "SPACE", "(", "2", ",", ")", "ENTER", "a", "ENTER")
+    check("...and takes the answer there, spaces and brackets too", says("saved: key 1 recalls it") and w.presets() == ["1 desk (2,)"], (w.presets(), w.over()))
     w.preset("near", Pose(w.looks()["pan"], w.looks()["tilt"], 60, "auto"), 2)
     press("z", "2")
     check("a view recalled: how all is set follows", stands("zoom 60"), line())
@@ -4298,7 +4466,7 @@ def t_list(w: World, check: Checks) -> None:
           'not there, USB Camera VID, 1600x1200, 5 fps model logitech.0991 why no camera whose name starts with "USB Camera VID" macOS lists: '
           "FaceTime HD Camera, OBSBOT Tiny 3 StreamCamera plugged in? -- else name it in [camera nimbie] device", r.out)
     w.conf.write_text(DEFAULT_CONFIG.replace("desk", "bare"))
-    check.has("one without presets: how to make one", "or auto presets none: my-camera save bare <preset> keeps where it looks",
+    check.has("one without presets: how to make one", "or auto presets none: my-camera save bare <preset> keeps how it is now",
               w.run("list", "bare").out)
     w.usb_is(usb_state(no_controls=1))
     r = w.run("list", "bare")
@@ -4429,7 +4597,7 @@ def t_quality(w: World, check: Checks) -> None:
     check("...one after the other, each with the best before it", "sharpness 50 -> 100: detail" in said and "together focus 2" in said, r.all())
     check("...but not at the price of what is lost in black", "contrast 100" not in said and re.search(r"contrast \d+ -> 75:", said), r.all())
     now = w.looks()
-    check("...and leaves all as it was", "now all as it was; my-camera live desk sets them" in said and now.get("8") == 1 and (
+    check("...and leaves all as it was", re.search(r"now all as it was. To keep that as a preset: my-camera save desk <preset> all focus=2[5-7] sharpness=100 contrast=75", said) and now.get("8") == 1 and (
         now.get("picture 8"), now.get("picture 3")) == (50, 50), (r.all(), now))
     p = w.start("quality", "desk", "--try-settings")
     check("while it tries", wait_for(lambda: w.looks().get("8") == 0, 30), w.looks())
@@ -4584,7 +4752,7 @@ def t_aim_words(w: World, check: Checks) -> None:
 
 
 def t_save(w: World, check: Checks) -> None:
-    r = w.run("save", "hopper")
+    r = w.run("save", "hopper", "view")
     check("save", r.out.endswith("\n  desk: preset 1 hopper = pan 30 tilt 0 zoom 0 focus auto\n") and r.rc == 0, r.all())
     check("the state directory it made is this user's alone", w.state.stat().st_mode & 0o777 == 0o700,
           oct(w.state.stat().st_mode))
@@ -4598,21 +4766,94 @@ def t_save(w: World, check: Checks) -> None:
     check.has("saving over a number keeps its label", "desk: preset 1 hopper = pan 28", w.run("save", "1").all())
     check("...each is one preset", w.presets() == ["1 hopper", "2 wall", "3"], w.presets())
     check.has("a camera's name is no preset's", "[2] ERROR 059 [2]: save: NIMBIE is a camera", w.run("save", "desk", "NIMBIE").all())
-    for name in ("../x", "0", "01", "a b"):
+    for name in ("../x", "0", "01", "a=b"):
         check.has(f"nor is {name}", f"[2] ERROR 056 [2]: save: {name}: a preset is a number from 1 on, or a label",
                   w.run("save", name).all())
-    check.has("a name is needed", "[2] ERROR 055 [2]: save: one number or label", w.run("save").all())
+    check.has("a name is needed", "[2] ERROR 055 [2]: save: a number or a label is needed", w.run("save").all())
     check.has("no empty word names one without a label", "[2] ERROR 048 [2]: : no camera, and no preset", w.run("aim", "").all())
     check.has("a camera that cannot turn has none", "[2] ERROR 057 [2]: nimbie cannot turn", w.run("save", "nimbie", "x").all())
     (w.state / "presets" / "desk" / "1.json").write_text('{"label": "", "pan": "left"}')
     check.has("a preset file that is none is named", "[1] ERROR 036 [1]: ", w.run("aim", "hopper").all())
 
 
+def t_presets_hold(w: World, check: Checks) -> None:
+    """2026-12-27: "please introduce named settings presets ... and call the one for the osbot "dvd-huellen (my-nimbie,
+    my-plex)"", and: "to ONLY be able to move the camera without touching the other settings"."""
+    sleeves = "dvd-huellen (my-nimbie, my-plex)"
+    def usb() -> list[float | None]:
+        """Its sharpness, contrast, backlight and tilt."""
+        return [w.looks().get(key) for key in ("picture 8", "picture 3", "picture 1", "tilt")]
+    r = w.run("save", "desk", sleeves, "all", "size=3840x2160", "focus=28", "sharpness=75", "contrast=25", "backlight=0")
+    check("all of it, some as given", r.rc == 0 and f"desk: preset 1 {sleeves} = pan 30 tilt 0 zoom 0 focus 28; exposure auto, white balance auto, "
+          "backlight 0, brightness 50, contrast 25, saturation 50, hue 50, sharpness 75, flicker off; 3840x2160 at 30 fps" in flat(r.out), r.all())
+    check("...the camera itself stays as it is", usb() == [None, None, None, 0] and "8" not in w.looks(), w.looks())
+    check("...and what it is saved from came in that size: it can do that", "-video_size 3840x2160" in w.calls(), w.calls())
+    check.has("list shows what it holds", f"presets 1 {sleeves}: pan 30 tilt 0 zoom 0 focus 28; exposure auto", flat(w.run("list", "desk").out))
+    w.usb_is(usb_state(5, -20))
+    w.run("save", "hopper", "pan", "tilt")
+    check("only two of all there is: it holds those", json.loads((w.state / "presets" / "desk" / "2.json").read_text()) == {"label": "hopper", "pan": 5, "tilt": -20})
+    (w.folder / "calls").unlink()
+    r = w.run("still", "DVD")
+    check("a still by the beginning of its label: turned, set, and in its size", r.rc == 0 and "-video_size 3840x2160" in w.calls() and re.search(
+        r"desk: backlight 9 -> 0, contrast 50 -> 25, sharpness 50 -> 75 \(preset 1 dvd-huellen \(my-nimbie, my-plex\)\) \[read back\]", flat(r.out)), (r.all(), w.calls()))
+    check("...as the camera has it", usb()[:3] == [75, 25, 0] and (w.looks().get("8"), w.looks().get("6")) == (0, 28), w.looks())
+    check.has("a second time nothing changes", "desk: its picture was set so already (preset 1", w.run("still", "1").out)
+    r = w.run("aim", "hopper")
+    check("the other one turns it and touches nothing else", r.rc == 0 and usb()[:3] == [75, 25, 0] and abs((usb()[3] or 0) + 20) <= 1 and "set so" not in r.out
+          and w.looks().get("8") == 0, (r.all(), w.looks()))
+    r = w.run("save", "hopper")
+    check("saved over, it holds what it did", "desk: preset 2 hopper = pan 5 tilt -20 (was: hopper: pan 5 tilt -20)" in flat(r.out), r.all())
+    w.run("save", "light", "exposure", "white-balance", "flicker=50-Hz")
+    check("one that turns nothing", json.loads((w.state / "presets" / "desk" / "3.json").read_text()) == {
+        "label": "light", "settings": {"exposure": "auto", "white balance": "auto", "flicker": "50 Hz"}})
+    r = w.run("aim", "light")
+    check("...sets a word, too, and does not turn", r.rc == 0 and "flicker off -> 50 Hz (preset 3 light)" in r.out and "pan" not in r.out and w.looks().get("picture 5") == 1, r.all())
+    check.has("a size is for a picture", "desk: its size, 3840x2160, is for the still, film or live picture that names the preset", flat(w.run("aim", "1").out))
+    for words, wanted in ((("colour",), "ERROR 108 [2]: save: colour: nothing a preset holds - all, view, picture, or one or more of pan, tilt, zoom, focus, exposure, white-balance"),
+                          (("gain",), "ERROR 108 [2]: save: gain: gain: once exposure is by hand"), (("size=4k",), "ERROR 109 [2]: save: size=4k: it takes WIDTHxHEIGHT"),
+                          (("sharpness=101",), "ERROR 110 [2]: save: sharpness takes 0 to 100"), (("focus=soft",), "ERROR 110 [2]: save: focus=soft: focus takes a number"),
+                          (("sharpness=auto",), "ERROR 110 [2]: save: sharpness takes 0 to 100"), (("sharpness=",), "ERROR 108 [2]: save: sharpness=: nothing a preset holds")):
+        check.has(f"save x {' '.join(words)}", wanted, flat(w.run("save", "x", *words).err))
+    w.run("save", "dvd-other", "view")
+    check.has("a beginning two have", "ERROR 111 [2]: dvd: 2 presets of desk begin so", w.run("aim", "dvd").err)
+    file = w.state / "presets" / "desk" / "3.json"
+    file.write_text('{"label": "light", "settings": {"sharpness": 70, "glow": 3}}')
+    check.has("what the camera has not is said, the rest is set", "WARNING: desk: not all is as preset 3 light has it: glow is not there, not 3", flat(w.run("aim", "light").err))
+    check("...set", usb()[0] == 70, w.looks())
+
+
+def t_live_preset_size(w: World, check: Checks) -> None:
+    """A preset with a size of its own, by its key in `live`: the camera is opened anew, and brought to it."""
+    ends_films(w)
+    w.run("save", "sleeves", "all", "size=3840x2160", "sharpness=75")
+    w.run("save", "hopper", "view")
+    (w.folder / "calls").unlink()
+    p = w.start("live", "desk")
+    def press(key: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", key, 0o644)
+    wait_for(lambda: "sharpness" in w.over(), 20)
+    press("1")
+    check("it comes in its size", wait_for(lambda: w.calls().count("-video_size 3840x2160") == 1, 20), w.calls())
+    check("...and as it was set", wait_for(lambda: w.looks().get("picture 8") == 75, 20), w.looks())
+    press("2")
+    press("h")
+    check("h says which there are", wait_for(lambda: "recall a preset: 1 sleeves, 2 hopper" in w.over(), 20), w.over())
+    press("h")
+    press(" ".join(("s", "3", *"big", "ENTER", *"size=1280x720", "ENTER")))
+    check("single ones by name, as on the command line; a size is shown at once", wait_for(lambda: w.calls().count("-video_size 1280x720") == 1, 30)
+          and json.loads((w.state / "presets" / "desk" / "3.json").read_text()) == {"label": "big", "size": "1280x720 30"}, (w.over(), w.calls()))
+    wait_for(lambda: "sharpness" in w.over(), 20)
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("one without a size leaves that alone", p.returncode == 0 and not err and w.calls().count("-video_size") == 3 and "(preset 2 hopper)" in flat(out), (out, err, w.calls()))
+
+
 def t_save_again(w: World, check: Checks) -> None:
     """2026-12-22 18:02, a Tiny 3 sent to tilt -59: it said -58, and `save` kept that; turned there it said
     -57. Each aim and save moved the preset another degree."""
     w.usb_is(usb_state(-3, -58))
-    w.run("save", "hopper")
+    w.run("save", "hopper", "view")
     w.usb_is(usb_state(-3, -57))                # aim hopper: it stops 1 degree off
     check.has("a view that is the preset's still leaves its numbers", "desk: preset 1 hopper = pan -3 tilt -58 zoom 0 "
               "focus auto (was: hopper: pan -3 tilt -58 ", w.run("save", "hopper").all())
@@ -4628,7 +4869,7 @@ def t_save_past_its_range(w: World, check: Checks) -> None:
     """2026-12-23, a Tiny 3 above a DVD loader, its USB cable in the way of any other place: it looked at tilt
     -93, past the -90 it reports, and v0.4 refused to save that."""
     w.usb_is(usb_state(0, -93))
-    check.has("a view past what the camera reports is saved as it is", "desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto", w.run("save", "hopper").all())
+    check.has("a view past what the camera reports is saved as it is", "desk: preset 1 hopper = pan 0 tilt -93 zoom 0 focus auto", w.run("save", "hopper", "view").all())
     w.usb_is(usb_state(20, 0, speed=60))
     r = w.run("aim", "hopper")
     check("turned away, it is found again", r.rc == 0 and re.search(
@@ -4792,10 +5033,13 @@ def t_completion_words(w: World, check: Checks) -> None:
     for words, wanted in ((("still",), [*both, "hopper", "2"]), (("still", "nimbie"), []),
                           (("-V", "film", "desk"), ["hopper", "2", "--seconds", "--slow-mo", "--"]), (("list",), both),
                           (("aim", "desk"), ["hopper", "2", "pan=", "tilt=", "zoom=", "focus="]),
-                          (("aim", "pan=3"), ["tilt=", "zoom=", "focus="]), (("quality",), [*both, "--try-settings"]),
+                          (("aim", "pan=3"), ["tilt=", "zoom=", "focus="]), (("save", "desk"), ["hopper", "2"]), (("quality",), [*both, "--try-settings"]),
                           (("quality", "desk"), ["nimbie", "--try-settings"])):
         check(f"after {' '.join(words)}", offers(*words) == wanted, offers(*words))
     check("no camera is asked for it: macOS says which there are", set(w.calls().splitlines()) == {"ffmpeg -hide_banner -f avfoundation -list_devices true -i "}, w.calls())
+    held = offers("save", "desk", "hopper")
+    check("after save and a preset, what it can hold", held[:7] == ["all", "view", "picture", "pan", "tilt", "zoom", "focus"] and {
+        "white-balance", "sharpness", "size"} < set(held), held)
     w.conf.unlink()
     r = w.run("diag", "complete")
     check("without a config the commands alone, and no error", r.err == "" and offers()[:1] == ["list"], r.all())
@@ -4956,7 +5200,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
     t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_late, t_slow_mo, t_quality, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
-    t_list, t_plugged, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
+    t_list, t_plugged, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_presets_hold, t_live_preset_size, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 

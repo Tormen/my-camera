@@ -135,17 +135,17 @@ def try_settings(camera: Camera, control: Control, rec: Recording) -> None:
                 OUT.say(f"    {setting.name:10}  best as it is, {setting.now}")
             else:
                 OUT.say(f"    {setting.name:10}  {setting.now} -> {number(best)}: detail {was.detail:.1f} -> {seen.detail:.1f} %")
-                better.append(f"{setting.name} {number(best)}")
+                better.append(f"{setting.name}={number(best)}")
     finally:
         with undisturbed():
             left = put_back(control, tried)
     if left:
         OUT.warn(f"{camera.name}: not put back: {', '.join(left)}", f"{SCRIPT_NAME} live {camera.name} sets them by hand")
     if better:
-        OUT.say(f"    together    {', '.join(better)}: detail {first.detail:.1f} -> {seen.detail:.1f} %, noise "
+        OUT.say(f"    together    {', '.join(better).replace('=', ' ')}: detail {first.detail:.1f} -> {seen.detail:.1f} %, noise "
                 f"{first.noise:.1f} -> {seen.noise:.1f} %")
     if not left:
-        OUT.say("    now         all as it was" + (f"; {SCRIPT_NAME} live {camera.name} sets them, h shows the keys" if better else ""))
+        OUT.say("    now         all as it was" + (f". To keep that as a preset: {SCRIPT_NAME} save {camera.name} <preset> all {' '.join(better)}" if better else ""))
 
 
 def put_back(control: Control, tried: Sequence[Setting]) -> list[str]:

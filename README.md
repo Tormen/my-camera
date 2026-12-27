@@ -56,8 +56,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
-  save [<camera>] <preset>  keep where the camera looks now as <preset>; a new label gets
-                            the lowest free number
+  save [<camera>] <preset> [<what>...]
+                            keep how the camera is now as <preset>; a new label gets the lowest
+                            free number. A preset sets what it holds and leaves all else alone:
+                            all, view (where it looks), picture (how that is set, and its size),
+                            or single ones, as they are now or as given: pan tilt sharpness=75
+                            size=3840x2160. None: all; for one that is there, what it held
 
   -Q  errors and warnings only   -V  more detail   -D  each command run, and FILE as its log
   --create-config [FILE]    the default config, on stdout or into a new FILE
@@ -67,7 +71,8 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
 <camera>: a [camera <name>] section of the config, or one plugged into USB that has none.
 Each has a short name and <manufacturer>.<model> (or with _), as `list` shows them: reach,
 logitech.reach. None: [my-camera] default, or the only one plugged in. `live` shows which
-there are when several are plugged in. <preset>: its number, or its label.
+there are when several are plugged in. <preset>: its number, or its label or the
+beginning of it; one with spaces in quotes.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -175,21 +180,35 @@ one and shows over it which there are.
 be looked at while it is made**, as `.part.mp4`, a second or two behind. A `.part.mp4` or `.part.jpg` that
 stays is one that was not finished; the film shows all but its last moments, after a power cut too.
 
-**Presets.** `save` keeps where the camera looks, for every kind of camera alike. A preset has a
-number and, if you like, a label, and is called by either. `save hopper` takes the lowest free number;
-`save 3` needs no label. Saving over one says what it was; an axis that still stands there, to 1 degree,
+**Presets. A preset sets what it holds, and leaves everything else as it is.** `save` keeps all of it: where
+the camera looks, how its picture is set, and in which size it comes. Say what it is to hold for less:
+
+| typed | the preset sets |
+|---|---|
+| `my-camera save sleeves` | everything |
+| `my-camera save hopper view` | only where it looks: pan, tilt, zoom and focus. A light you have just set right stays |
+| `my-camera save sunny picture` | only how its picture is set, and its size: the camera does not turn |
+| `my-camera save up pan tilt` | only these two |
+| `my-camera save "small print (desk)" all size=3840x2160 sharpness=75` | everything, two of it with another value than now; the camera itself stays as it is |
+
+A setting the camera makes itself is kept as `auto`. A size goes with the still, film or live picture that names
+the preset; `aim` cannot give it. `save` tries it first: one the camera does not have is not saved.
+
+A preset has a number and, if you like, a label, and is called by either, or by what its label alone begins with:
+`my-camera live small`. `save hopper` takes the lowest free number; `save 3` needs no label. Saving over one keeps
+what it holds, with the values of now, and says what it was; an axis that still stands there, to 1 degree,
 keeps its number, as some cameras stop 1 degree off. A still, film or live picture that names a
 preset opens the picture first, then turns, and only once the camera has arrived is the still taken or
-the command started. A camera that does not arrive is an error, and nothing is taken. A label has
-letters, digits, `_`, `.` and `-`, not digits alone, and is no camera's name.
+the command started. A camera that does not arrive is an error, and nothing is taken. A label
+begins with a letter or a digit, has no `=` in it, is not digits alone, and is no camera's name.
 
 Who keeps them depends on the camera:
 
 - **An INSTAR keeps them itself,** numbers 1 to 8. One saved here is in its own page and app, by the same
-  number and name, and one set there is a preset here. A name given there may have spaces: `my-camera aim
-  entrance "front door"`. Its home, park and alarm positions are preset numbers too: saving over such a
+  number and name, and one set there is a preset here: `my-camera aim entrance "front door"`. They hold where it
+  looks, nothing else. Its home, park and alarm positions are preset numbers too: saving over such a
   preset moves them.
-- **For a USB camera my-camera keeps them,** any number, as pan, tilt, zoom and focus. An OBSBOT has presets
+- **For a USB camera my-camera keeps them,** any number. An OBSBOT has presets
   of its own as well, set in OBSBOT Center; my-camera does not see those, nor OBSBOT Center these: another
   program can set them only through its maker's SDK.
 
@@ -211,8 +230,8 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | key | what it does |
 |---|---|
 | cursor keys | turn the view that way while they are held; the edges in the config's `pan` and `tilt` say which angle that is: without them it may go the other way |
-| `1` to `9` | turn it to that preset |
-| `s`, then `1` to `9` | save the view as that preset; its label is asked: Return for none, Esc to save nothing |
+| `1` to `9` | recall that preset; for one with another size the camera is opened anew, a film under way is ended and kept |
+| `s`, then `1` to `9` | save a preset under that number. Its label is asked: Return for none. Then what it is to set: `a` all, `v` only the view, `p` only the picture, or names as for `save`: `pan tilt`, `all size=3840x2160`; Return: all, or for one that is there what it did. Esc saves nothing. One with a size is shown in it at once |
 | `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |
 | `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
 | `a` | the camera sets it by itself, or it is set by hand; focus, brightness and colours then stay as the camera had them: that takes some seconds, as the value is looked for in the picture |
@@ -306,8 +325,9 @@ $ my-camera live hopper
   desk: live, until its window is closed (q)
   keys, in its window or on this terminal: h shows them all, q closes it
   presets: key 1: hopper, key 2: a view without a label
-  save this view as 1 to 9 (Esc: do not save): 3
-  its label: letters, digits, _ . - (Return: none, Esc: do not save): tray
+  save as 1 to 9 (Esc: do not save): 3
+  its label (Return: none, Esc: do not save): tray
+  it sets a all, v view, p picture, or names: pan sharpness=75 (Return: all, Esc: do not save): v
   desk: preset 3 tray = pan 12 tilt -40 zoom 0 focus auto
   presets: key 1: hopper, key 2: a view without a label, key 3: tray
   saved: key 3 recalls it

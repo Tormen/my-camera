@@ -9,6 +9,7 @@ import os
 import re
 import select
 import termios
+import textwrap
 import time
 import tty
 from collections.abc import Callable, Mapping
@@ -20,8 +21,8 @@ from typing import Final
 
 from live_view import Row, View, turned
 from live_window import ESC, Window
-from my_camera import (NAME, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Range, Recording, Setting, check_aim,
-                       check_label, number, pose_from, program, run_tool, save_view, turn, with_plugged)
+from my_camera import (LABEL, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, check_aim,
+                       check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -34,6 +35,8 @@ CHOOSES: Final[Mapping[str, str]] = {
 MORE: Final = ("+", "=")        # = : the + of a keyboard that has it there, without Shift
 HELD: Final = (*OPPOSITE, *MORE, "-")       # the keys that are held down
 TRIES: Final = 4            # presses a camera may round back to where it was, as an OBSBOT its exposure, till one is no use
+HOLDS: Final[Mapping[str, str]] = {"a": "all", "v": "view", "p": "picture"}        # what a preset is to hold, in a letter
+LINE: Final = re.compile(r"[^\x00-\x1f\x7f]*")
 KEY: Final = re.compile(r"\x1b[\[O][0-?]*[ -/]*([@-~])|.", re.DOTALL)       # what one key sends
 
 
@@ -189,6 +192,7 @@ class Steering:
         self._offered: list[Camera] = []    # the cameras to choose from, while they are shown
         self._marked = 0                    # of them
         self.chosen: Camera | None = None   # the one to be shown in place of this one
+        self.bring_to: Preset | None = None     # ...and where it is to look, and how
 
     def __enter__(self) -> Steering:
         self._keys.__enter__()              # first: a key pressed as soon as it is named counts
@@ -243,7 +247,8 @@ class Steering:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
         first, then the letters as in the alphabet."""
         found = [Row(ARROWS, "cursor keys: move the camera"), Row(
-            f"1 to {self._last}", "recall a preset", active="" if any(preset.number <= 9 for preset in self._camera.presets.all()) else "once s saved one"), Row("s", "save this view as a preset")] if self._turns() else []
+            f"1 to {self._last}", "recall a preset" + (f": {there}" if (there := textwrap.shorten(", ".join(
+                str(preset) for preset in self._camera.presets.all() if preset.number <= 9), 70, placeholder=" ...")) else ""), active="" if there else "once s saved one"), Row("s", "save how it is now, or some of it, as a preset")] if self._turns() else []
         if self._settings:
             now = self._now()
             found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now, active=once(setting)) for setting in self._settings]
@@ -275,10 +280,10 @@ class Steering:
             if key == "c":
                 self.offer()
             self._picture(key)
+            if not self.chosen and (control := self._camera.control):
+                self._steer(control, key, ended)
             if self.chosen:
                 return False
-            if control := self._camera.control:
-                self._steer(control, key, ended)
         except Err as e:
             OUT.warn(e.text, *e.hints)
             self._view.set(said=e.text)
@@ -382,10 +387,11 @@ class Steering:
         if key == "s":
             try:
                 if saved := self._ask(ended):
-                    check_label(self._config, self._camera.presets, *saved)
                     save_view(self._camera, control, *saved, clock=self._view)
                     self._show_presets()
                     self._say(f"saved: key {saved[0]} recalls it")
+                    if saved[2].get("size") and (its := self._camera.presets.get(f"{saved[0]}")):
+                        self._recall(control, f"{its.number}")          # a size the camera cannot do shows at once
             finally:
                 self._show_settings()
         elif key in OPPOSITE:
@@ -465,28 +471,37 @@ class Steering:
         self._say(f"{now.name} {number(best)} by hand, {kept.so}" if off <= kept.near else f"{now.name} by hand: + and - until it is right")
         return best
 
-    def _ask(self, ended: Callable[[], bool]) -> tuple[int, str] | None:
-        """The number and the label to save the view as; None: it is not to be saved."""
+    def _ask(self, ended: Callable[[], bool]) -> tuple[int, str, Mapping[str, str]] | None:
+        """The number and the label to save as, and what of the camera; None: nothing is to be saved."""
         def show(text: str) -> None:
             self._view.set(asked=text)
-        number = self._keys.answer(f"save this view as 1 to {self._last} (Esc: do not save): ", self._digit, ended, show, one_key=True)
+        number = self._keys.answer(f"save as 1 to {self._last} (Esc: do not save): ", self._digit, ended, show, one_key=True)
         there = self._camera.presets.get(number) if number else None
-        label = self._keys.answer(f"its label{f', in place of {there}' if there else ''}: letters, digits, _ . - "
-                                  "(Return: none, Esc: do not save): ", NAME, ended, show) if number else None
-        if not number or label is None:
+        label = self._keys.answer(f"its label{f', in place of {there}' if there else ''} "
+                                  "(Return: none, Esc: do not save): ", LABEL, ended, show) if number else None
+        if label:
+            check_label(self._config, self._camera.presets, int(number or 0), label := label.strip())
+        what = "" if self._camera.presets.VIEW_ONLY else self._keys.answer(
+            f"it sets a all, v view, p picture, or names: pan sharpness=75 (Return: {'what it did' if there else 'all'}, Esc: do not save): ",
+            LINE, ended, show) if label is not None else None
+        if not number or label is None or what is None or not self._camera.control:
             self._say("nothing was saved")
             return None
-        return int(number), label
+        return int(number), label, to_hold(self._camera, self._camera.control, tuple(HOLDS.get(word, word) for word in what.split()), there)
 
     def _recall(self, control: Control, number: str) -> None:
         if preset := self._camera.presets.get(number):
-            check_aim(self._camera, preset.pose, str(preset))
+            check_aim(self._camera, preset)
+            its = self._camera.at(preset.mode)
+            if its.mode() != self._camera.mode():       # another size: the camera is opened anew
+                self.chosen, self.bring_to = its, preset
+                return
             try:
-                turn(self._camera, control, preset.pose, str(preset), clock=self._view)
+                go_to(self._camera, control, preset, clock=self._view)
             finally:
                 self._show_settings()                   # its zoom and focus
         else:
-            self._say(f"there is no preset {number}: s and {number} save the view as that")
+            self._say(f"there is no preset {number}: s and {number} save one")
 
     def _step(self, edge: str, now: Pose) -> Pose:
         """Where the view is one STEP nearer to EDGE than NOW."""
