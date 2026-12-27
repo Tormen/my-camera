@@ -43,7 +43,10 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType, TracebackType
-from typing import Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TextIO, Union, cast, get_args
+
+if TYPE_CHECKING:
+    from quality import Quality
 
 SCRIPT_NAME: Final = "my-camera"
 SCRIPT_VERSION: Final = "v0.16"
@@ -69,6 +72,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             window or on this terminal, turn the camera, zoom, change its settings,
                             turn the picture, save presets, film and take pictures: h shows them all.
                             -V: with its angles, and at each edge how far that is from its range
+  quality [<camera>...] [--try-settings]
+                            how good its picture is, measured in the middle of it: fine detail,
+                            noise, brightness, what is lost in white or black. Several cameras are
+                            compared: let the same thing fill the middle of each. --try-settings:
+                            tries focus, sharpness, backlight and contrast for about a minute, says
+                            which value shows the most detail, and leaves all as it was
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
@@ -434,7 +443,7 @@ def user() -> str:
 
 def modules() -> list[Path]:
     """The files of this tool beside its launcher."""
-    return sorted([HERE / "my_camera.py", *HERE.glob("live_*.py"), *HERE.glob("picture_*.py"), *HERE.glob("control_*.py")])
+    return sorted([HERE / "my_camera.py", HERE / "quality.py", *HERE.glob("live_*.py"), *HERE.glob("picture_*.py"), *HERE.glob("control_*.py")])
 
 
 def version_line() -> str:
@@ -1141,9 +1150,10 @@ FILM: Final = ("-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"
 # blocksize: into a pipe that is read as it fills, macOS lets a larger piece wait for ever
 LIVE: Final = ("-an", "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                "-crf", "20", "-pix_fmt", "yuv420p", "-g", "30", "-blocksize", "4096", "-f", "mpegts")
-Kind = Literal["still", "film", "live"]
+Kind = Literal["still", "film", "live", "measure"]
 KINDS: Final[Mapping[Kind, tuple[str, tuple[str, ...]]]] = {      # the file's extension, how it is encoded
-    "still": ("jpg", STILL), "film": ("mp4", FILM), "live": ("ts", LIVE)}
+    "still": ("jpg", STILL), "film": ("mp4", FILM), "live": ("ts", LIVE),
+    "measure": ("none", ("-an", "-fps_mode", "passthrough", "-f", "null"))}
 SETTLED: Final = 2.0            # seconds of picture until exposure and focus are right; a film's tail
 FIRST_PICTURE_LIMIT: Final = 120.0      # someone may have to find the dialog on this Mac's screen
 SLOW_PICTURE: Final = 6         # seconds until a wait is explained: waking takes the Tiny 3 about 4
@@ -1222,11 +1232,11 @@ class Recording:
     Beside the picture, by its <base>: .log stays; .job, .pipe, .stop, .ended and the picture under
     way, .part, go. A live picture's .part is a pipe: whoever shows it reads it there."""
 
-    def __init__(self, camera: Camera, job: FilmJob, app: Path | None, films: Path, kind: Kind) -> None:
+    def __init__(self, camera: Camera, job: FilmJob, app: Path | None, films: Path, kind: Kind, filters: str = "") -> None:
         self._camera, self._job = camera, job
         self._kind: Kind = kind
         self._ext, encode = KINDS[kind]
-        self._ffmpeg = [program("ffmpeg"), "-nostdin", "-hide_banner", *job.input_args, *TRANSPOSE[camera.rotate],
+        self._ffmpeg = [program("ffmpeg"), "-nostdin", "-hide_banner", *job.input_args, *(("-vf", filters) if filters else TRANSPOSE[camera.rotate]),
                         *encode, "-y"]
         self._run_by = [program("open"), "-n", "-W", os.fspath(app), "--args"] if app else ["/bin/dash"]
         self._films = films
@@ -1389,6 +1399,10 @@ class Recording:
         self.began = datetime.datetime.now() - datetime.timedelta(seconds=now - self._zero)
         return True
 
+    def said(self) -> Sequence[str]:
+        """What ffmpeg has said so far, line by line."""
+        return self._lines[:]
+
     def at(self) -> float:
         """Where the film is now, in seconds from its beginning."""
         return uptime() - self._zero
@@ -1498,7 +1512,8 @@ def film_seconds(rec: Recording, take: Take) -> int:
     return 1
 
 
-def opening(camera: Camera, site: Site, films: Path | None, kind: Kind = "still") -> Recording:
+def opening(camera: Camera, site: Site, films: Path | None, kind: Kind = "still",
+            filters: str = "") -> Recording:
     """CAMERA's picture, ready for `with` to open it. It is opened for a turn and for `save` too, and
     then nothing of it is kept: asleep, the Tiny 3 ignores every turn and says it looks where it sleeps."""
     if absent := camera.picture.absent():
@@ -1506,7 +1521,7 @@ def opening(camera: Camera, site: Site, films: Path | None, kind: Kind = "still"
         raise Err("012", f"{camera.name}: {reason}", 1, *hints)
     job = camera.picture.job()
     state = make_state(site)
-    return Recording(camera, job, mac_app(state) if job.app else None, films or state / "films", kind)
+    return Recording(camera, job, mac_app(state) if job.app else None, films or state / "films", kind, filters)
 
 
 def record(take: Take, site: Site, films: Path | None) -> int:
@@ -1622,7 +1637,7 @@ def live_one(config: Config, site: Site, camera: Camera, preset: str, to: Pose |
 # the commands
 # =========================================================================
 
-VERBS: Final = ("list", "still", "film", "live", "aim", "save")
+VERBS: Final = ("list", "still", "film", "live", "quality", "aim", "save")
 
 
 @dataclass(frozen=True)
@@ -1632,6 +1647,7 @@ class Call:
     words: tuple[str, ...]          # what follows the verb, options aside
     seconds: int = 0                # film: 0, none given
     slow_mo: bool = False           # film, live
+    try_settings: bool = False      # quality
     command: tuple[str, ...] = ()   # film: what follows --
 
 
@@ -1765,6 +1781,32 @@ def cmd_take(config: Config, site: Site, call: Call) -> int:
     return record(Take(camera, preset, to, call.seconds, call.command), site, config.films)
 
 
+def cmd_quality(config: Config, site: Site, call: Call) -> int:
+    """`quality`: one camera's, or several cameras' one after the other."""
+    from quality import compare, graph, measure, try_settings
+    cameras = [config.camera(word) for word in call.words]
+    if None in cameras:
+        raise Err("103", f"quality: {call.words[cameras.index(None)]}: no camera", 2, config.names())
+    found: list[tuple[str, Quality]] = []
+    for camera in dict.fromkeys(c.name for c in cameras if c) or [pick(config, ())[0].name]:
+        one = cast(Camera, config.camera(camera))
+        size = one.picture.about().size
+        with opening(one, site, config.films, "measure", graph(max(size) if size else 1920)) as rec:
+            rec.wait_first_picture()
+            OUT.phase = f"while {camera} was measured: nothing was kept"
+            if not call.try_settings:
+                found.append((camera, measure(camera, rec, SETTLED)))
+                continue
+            if one.control is None:
+                raise Err("104", f"{camera}: its settings cannot be changed from here", 1, f"[camera {camera}] control names what does")
+            rec.run_for(SETTLED)
+            OUT.phase = f"while {camera}'s settings were tried: they are as they were"
+            try_settings(one, one.control, rec)
+    if found:
+        compare(found)
+    return 0
+
+
 def cmd_aim(config: Config, site: Site, call: Call) -> int:
     """`aim`: to a preset, or to the axes named."""
     camera, rest = pick(config, call.words)
@@ -1863,7 +1905,8 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
     typed = [w for w in itertools.dropwhile(lambda w: w not in VERBS, words) if not w.startswith("-")]
     if not typed:
         return ["list:each camera, what it can do, where it looks", "still:one picture",
-                "film:a film of N seconds, or of a command", "live:the picture in a window", "aim:turn, zoom or focus",
+                "film:a film of N seconds, or of a command", "live:the picture in a window",
+                "quality:how good its picture is, and with which settings", "aim:turn, zoom or focus",
                 "save:keep where the camera looks as a preset", "-Q:errors only", "-V:more detail",
                 "-D:each command run", "--config:this config file", "--create-config:the default config",
                 "--run-tests:the tests", "--version:the version", "-h:the usage"]
@@ -1876,6 +1919,10 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
     if camera and verb != "list" and not rest[1 if named else 0:]:
         found += [f"{preset.label or preset.number}:preset {preset.number} of {camera.name}".replace(":", r"\:", preset.label.count(":"))
                   for preset in soon(camera.presets.all)]
+    if verb == "quality":
+        return [f for f in found if ":camera " in f] + [
+            f"{c.name}:camera {c.model}" for c in (config.cameras if config and rest else ()) if c.name not in rest] + [
+            "--try-settings:which values show the most detail"]
     if verb == "aim":
         used = {word.partition("=")[0] for word in rest}
         found += [f"{axis}=:{axis} to a number" + (", or auto" if axis == "focus" else "")
@@ -1946,6 +1993,7 @@ def show(text: str) -> Callable[[], int]:
 def parse(argv: Sequence[str]) -> tuple[Options, Call]:
     """The command line ARGV: options stand before the command or behind it, up to a --."""
     options, words, seconds, slow_mo = Options(), list[str](), "", False
+    try_settings = False
     left = collections.deque(argv)
     command: tuple[str, ...] | None = None
 
@@ -1992,6 +2040,8 @@ def parse(argv: Sequence[str]) -> tuple[Options, Call]:
             options.admin = lambda what=tuple(left): run_tests(what)
         elif option == "--slow-mo":
             slow_mo = True
+        elif option == "--try-settings":
+            try_settings = True
         elif option == "--seconds":
             seconds = value(given, equals) or "nothing"
         elif option.lstrip("-") in VERBS:
@@ -2009,9 +2059,11 @@ def parse(argv: Sequence[str]) -> tuple[Options, Call]:
         raise Err("066", f"{words[0]} takes no {'--seconds' if seconds else '--'}: only film does", 2)
     if slow_mo and words[0] not in ("film", "live"):
         raise Err("100", f"{words[0]} takes no --slow-mo: only film and live do", 2)
+    if try_settings and words[0] != "quality":
+        raise Err("105", f"{words[0]} takes no --try-settings: only quality does", 2)
     if seconds and not re.fullmatch(r"0*[1-9]\d*", seconds):
         raise Err("067", f"film: --seconds {seconds}: whole seconds, 1 or more", 2)
-    return options, Call(words[0], tuple(words[1:]), int(seconds or 0), slow_mo=slow_mo, command=command or ())
+    return options, Call(words[0], tuple(words[1:]), int(seconds or 0), slow_mo=slow_mo, try_settings=try_settings, command=command or ())
 
 
 def main(argv: Sequence[str]) -> int:
@@ -2026,7 +2078,7 @@ def main(argv: Sequence[str]) -> int:
     config = with_plugged(config)           # after that, which begins the run again: macOS is asked once
     enter_venv(needs_of(config))
     OUT.detail(f"config: {', '.join(config.files)}")
-    return {"list": cmd_list, "still": cmd_take, "film": cmd_take, "live": cmd_take, "aim": cmd_aim, "save": cmd_save}[call.verb](
+    return {"list": cmd_list, "still": cmd_take, "film": cmd_take, "live": cmd_take, "quality": cmd_quality, "aim": cmd_aim, "save": cmd_save}[call.verb](
         config, site, call)
 
 
@@ -2307,6 +2359,20 @@ FAKE_FFMPEG: Final = r"""
 case " $* " in
 *" -list_devices true "*) cat "$S/devices" >&2; exit 251 ;;
 esac
+# what its filters measure for `quality`: as a Reach over a desk, 2026-12-27, sharp with its lens at 20 to 26, where its
+# autofocus does not take it; its picture blue, through the film that was still on its lens
+measured='
+import json, sys
+usb, n, asked = json.load(open(sys.argv[1])), int(sys.argv[2]), sys.argv[3]
+lens = 45 if usb.get("8", 1) else usb.get("6", 100)
+fine = 12 / (1 + abs(lens - 26) / 10) * (1 + (usb.get("picture 8", 50) - 50) / 200) * (1 + usb.get("picture 3", 50) / 400)
+black = 60 if usb.get("picture 3", 50) > 75 else 3 if abs(lens - 26) > 9 else 14      # sharp, what is dark is darker
+u, v = (138, 109) if "Reach" in asked else (125, 132)
+for who, says in (("noise", {"psnr.mse.y": 0.875}), ("white", {"signalstats.YAVG": 0}), ("black", {"signalstats.YAVG": black}),
+                  ("seen", {"psnr.mse.y": fine ** 2, "signalstats.YAVG": 116, "signalstats.UAVG": u, "signalstats.VAVG": v})):
+    print(f"[metadata@{who} @ 0x1] frame:{n}    pts:1       pts_time:0.1")
+    for what, value in says.items(): print(f"[metadata@{who} @ 0x1] lavfi.{what}={value:.6f}")
+'
 lag=0 dies=0 ends=0 mute= bad= deaf= size=640x480 prev=
 . "$S/how"
 for a; do
@@ -2340,6 +2406,9 @@ while :; do
 			cp "$HOME/usb.json" "$a.tmp" && mv "$a.tmp" "$a"      # as -atomic_writing does
 		fi
 	fi
+	case " $* " in
+	*" -vf crop="*metadata@seen*) "$PYTHON" -I -S -c "$measured" "$HOME/usb.json" "$n" "$*" >&2 ;;
+	esac
 	printf 'frame=%5d fps=0.0 q=-1.0 size=N/A time=00:00:00.00 bitrate=N/A\r' "$n" >&2
 	if [ "$dies" -gt 0 ] && [ "$n" -ge "$dies" ]; then
 		echo '[in#0/avfoundation @ 0x1] Error during demuxing: Input/output error' >&2
@@ -4340,6 +4409,50 @@ def t_slow_mo(w: World, check: Checks) -> None:
     check("...and nothing went wrong", p.returncode == 0 and "WARNING" not in err and "ERROR" not in err, (out, err))
 
 
+def t_quality(w: World, check: Checks) -> None:
+    """2026-12-27: "if the quality feature makes sense then please built it in under the verb "quality"". The Reach of that
+    day: its autofocus had missed the desk, and a blue protective film was still on its lens."""
+    plug(w, TINY_LINE, REACH_LINE)
+    before = json.loads(w.usb.read_text())
+    r = w.run("quality")
+    check("the usual camera, in a table of one", r.rc == 0 and [" ".join(row.split()) for row in r.out.splitlines()[-2:]] == [
+        "CAMERA DETAIL NOISE BRIGHT WHITE BLACK COLOUR", "desk 4.7 % 1.0 % 46 % 0 % 1 % +7"], r.all())
+    check("...nothing is kept, and nothing was set", w.films() == [] and json.loads(w.usb.read_text()).get("8") == before.get("8"), w.films())
+    r = w.run("quality", "reach", "obsbot.tiny-3")
+    check("two are compared, by either name", r.rc == 0 and "as much detail: reach and desk" in r.out and "the same thing fills" in r.out, r.all())
+    check.has("a film left on a lens shows in its colours", "WARNING: reach is much bluer than desk [-29, +7] - its white balance, or a "
+              "protective film still on its lens?", r.err)
+    r = w.run("quality", "desk", "--try-settings")
+    said = flat(r.out)
+    check("--try-settings finds where the lens is sharp, which the autofocus missed", r.rc == 0 and re.search(
+        r"focus auto -> 2[5-7]: detail 4.7 -> 1[12].\d %", said), r.all())
+    check("...one after the other, each with the best before it", "sharpness 50 -> 100: detail" in said and "together focus 2" in said, r.all())
+    check("...but not at the price of what is lost in black", "contrast 100" not in said and re.search(r"contrast \d+ -> 75:", said), r.all())
+    now = w.looks()
+    check("...and leaves all as it was", "now all as it was; my-camera live desk sets them" in said and now.get("8") == 1 and (
+        now.get("picture 8"), now.get("picture 3")) == (50, 50), (r.all(), now))
+    p = w.start("quality", "desk", "--try-settings")
+    check("while it tries", wait_for(lambda: w.looks().get("8") == 0, 30), w.looks())
+    ctrl_c(p)
+    out, err = p.communicate(timeout=60)
+    check("a Ctrl-C puts all back, too", p.returncode == 130 and w.looks().get("8") == 1 and "they are as they were" in flat(err), (out, err, w.looks()))
+    check.has("a word that is no camera", "ERROR 103 [2]: quality: hopper: no camera", w.run("quality", "hopper").err)
+    check.has("what does not try settings", "ERROR 105 [2]: still takes no --try-settings", w.run("still", "--try-settings").err)
+    w.conf.write_text("[camera mac]\npicture = macos\ndevice = FaceTime\n")
+    check.has("a camera that has none to try", "ERROR 104 [1]: mac: its settings cannot be changed", w.run("quality", "mac", "--try-settings").err)
+    w.how("dies=3")
+    check.has("a picture that ends", "ERROR 101 [1]: mac: the picture ended before it was measured (ffmpeg [1])", w.run("quality", "mac").err)
+
+
+def t_quality_real_ffmpeg(w: World, check: Checks) -> None:
+    """The filters are ffmpeg's own business: only the real one can say whether it takes them."""
+    if real_ffmpeg(w) is None:
+        return check("skipped: there is no ffmpeg", True)
+    r = w.run("quality", "x")
+    row = r.out.splitlines()[-1].split() if r.rc == 0 else []
+    check("a test picture is measured", row[:1] == ["x"] and float(row[1]) > 1 and 20 < float(row[5]) < 90, r.all())
+
+
 def t_live_choose(w: World, check: Checks) -> None:
     """2026-12-27: "Else have the VIEWER also be able to list models and select with 1-9 and with cursor + Enter please on screen"."""
     plug(w, TINY_LINE, REACH_LINE)
@@ -4679,7 +4792,8 @@ def t_completion_words(w: World, check: Checks) -> None:
     for words, wanted in ((("still",), [*both, "hopper", "2"]), (("still", "nimbie"), []),
                           (("-V", "film", "desk"), ["hopper", "2", "--seconds", "--slow-mo", "--"]), (("list",), both),
                           (("aim", "desk"), ["hopper", "2", "pan=", "tilt=", "zoom=", "focus="]),
-                          (("aim", "pan=3"), ["tilt=", "zoom=", "focus="])):
+                          (("aim", "pan=3"), ["tilt=", "zoom=", "focus="]), (("quality",), [*both, "--try-settings"]),
+                          (("quality", "desk"), ["nimbie", "--try-settings"])):
         check(f"after {' '.join(words)}", offers(*words) == wanted, offers(*words))
     check("no camera is asked for it: macOS says which there are", set(w.calls().splitlines()) == {"ffmpeg -hide_banner -f avfoundation -list_devices true -i "}, w.calls())
     w.conf.unlink()
@@ -4688,7 +4802,7 @@ def t_completion_words(w: World, check: Checks) -> None:
     listed = {line.partition(":")[0] for line in complete(None, ())}
     check("every command and option of the usage is offered", all(
         name in listed for name in re.findall(r"(?m)^  ([a-z]+) |(?<=[ \[])(--?[A-Za-z-]+)(?=[ \]\n])", USAGE)
-        for name in name if name and name not in ("--seconds", "--slow-mo", "--")), listed)
+        for name in name if name and name not in ("--seconds", "--slow-mo", "--try-settings", "--")), listed)
 
 
 ON_TAB: Final = r"""
@@ -4840,7 +4954,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_late, t_slow_mo, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_window_keys, t_live_late, t_slow_mo, t_quality, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
     t_list, t_plugged, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,

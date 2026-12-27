@@ -47,6 +47,12 @@ usage: my-camera [--config FILE] [-Q] [-V] [-D [FILE]] <command> ...
                             window or on this terminal, turn the camera, zoom, change its settings,
                             turn the picture, save presets, film and take pictures: h shows them all.
                             -V: with its angles, and at each edge how far that is from its range
+  quality [<camera>...] [--try-settings]
+                            how good its picture is, measured in the middle of it: fine detail,
+                            noise, brightness, what is lost in white or black. Several cameras are
+                            compared: let the same thing fill the middle of each. --try-settings:
+                            tries focus, sharpness, backlight and contrast for about a minute, says
+                            which value shows the most detail, and leaves all as it was
   aim [<camera>] <preset>   turn to a preset
   aim [<camera>] [pan=<n>] [tilt=<n>] [zoom=<n>] [focus=<n>|auto]
                             turn, zoom or focus; what is not named stays
@@ -112,6 +118,22 @@ many pictures a second as it can: an OBSBOT Tiny 3 120, a Logitech Reach or MX B
 `picture_macos.py`; `slow-mo` in its section says it for another one). The film runs as fast as life, with its sound and its
 times; played slowly it shows what is too quick for the eye: `mpv --speed=0.25 <film>`. A Reach films without its own
 microphone then, which gives only noise; another one in `sound` is kept.
+
+**How good a picture is** says `quality`, measured by ffmpeg in the middle of the picture, half as wide and half as high,
+over eight pictures; nothing is kept:
+
+| column | what it is |
+|---|---|
+| DETAIL | how far fine things, a pen's strokes, stand out against how bright the picture is: focus and contrast in one |
+| NOISE | how far a point differs from picture to picture; what moves counts, too |
+| BRIGHT | how bright it is, between black and white |
+| WHITE, BLACK | how much of it is so bright or so dark that nothing is left to see |
+| COLOUR | above 0: red rather than blue |
+
+`quality obsbot reach` compares cameras. That says something only when the same thing fills the middle of each picture. One
+that is much bluer than the other is pointed out: its white balance is off, or the protective film is still on its lens.
+`--try-settings` tries focus, sharpness, backlight and contrast one after the other, each with the best before it. A value
+that costs parts of the picture, all white or all black, does not win. Afterwards everything is as it was.
 
 The config is the first of these that is there: `$MY_CAMERA_CONFIG`, `--config FILE`, `my-camera.conf`
 in the site's config directory (`CONFIG_SEARCH_DIR` in the site file), `~/.my-camera.conf`,
@@ -313,11 +335,21 @@ recording of a real one, a network camera a stand-in on this machine, built from
 
 ## Learned
 
-### 2026-12-27 12:40 to 12:42  #FROM:the same Reach, filmed while its white balance was changed over USB
-- **The white balance it reports while that is automatic is not the one it uses:** it said about 4960 K, and set to that by hand
-  the picture was much bluer (its red against its blue 0.64 instead of 0.76); the same colours came at 6274 K. An OBSBOT
-  Tiny 3 always says 3700. So `a` in `live` looks for the value in the picture.
-- Its automatic is slow: handed back to it, the colours stayed as they were for 5 to 6 seconds, then went over within 2.
+### 2026-12-27 13:05 to 13:18  #FROM:an OBSBOT Tiny 3 and a Logitech Reach over a desk, filmed while each setting was changed
+- Paper sleeves with thin handwriting, both cameras at once. The narrowest edge each can show, on the paper: the Tiny 3
+  0.27 mm at 3840x2160 and 0.44 mm at 1920x1440, the Reach 0.48 mm at 1920x1080 with its lens by hand.
+- **The Reach's autofocus missed the desk:** it chose about 30, sharpest was 20 to 22, with thin writing's edges a third as
+  wide. The Tiny 3's autofocus was as good as by hand once it had come to rest.
+- The Tiny 3 shows thin writing darkest with backlight 0 (at 4 the strokes were 50 percent darker than the paper, at 0 82).
+  Contrast 50 turned a fifth of the picture black; sharpness 75 was nearly as good as 100, with less noise.
+- With a strip of sun on the paper the Tiny 3 lost nothing in white; the Reach did, in up to half of it.
+- After a sudden change of light the Tiny 3's exposure was right again in 2 to 3 seconds, the Reach's in 0.2 to 6.
+- White balance on automatic: the Reach reported 4012 K, and its paper was as blue as by hand at 3500 (red against blue 0.68;
+  at 4500 0.84, at 5500 1.0). The Tiny 3 always reports 3700, whatever it does. So `a` in `live` looks for the value in the picture.
+- **A transparent blue protective film on a new camera's lens** makes everything blue, and no white balance takes it away.
+
+### 2026-12-27 12:40 to 12:52  #FROM:the same two cameras, filmed
+- As fast as they can, on a Mac that was busy encoding: the Reach 60 pictures a second, as it says; the Tiny 3 106 of its 120.
 - A picture may come later than usual, on a busy Mac for instance. `a` therefore looks at its result once more, 1.5 s later,
   and searches again more slowly when that is another picture.
 

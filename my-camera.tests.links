@@ -131,3 +131,11 @@ LATE	live late	how late it may come
 slow_mo	slow mo	a camera at its fastest
 toggled	slow mo	slow motion on and off
 FASTEST	slow mo	how fast each model is
+cmd_quality	quality	one camera and two, what is wrong with a call
+graph	quality	what ffmpeg is asked to measure
+heard	quality	ffmpeg's lines become a measurement
+measure	quality	a picture that ends before it was measured
+try_settings	quality	each setting tried and put back
+try_one	quality	the best value, and what it may cost
+compare	quality	the table and what follows from it
+graph	quality real ffmpeg	the real one takes the filters
