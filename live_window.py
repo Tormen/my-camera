@@ -27,6 +27,7 @@ NAMED: Final = {"UP": "top", "DOWN": "bottom", "LEFT": "left", "RIGHT": "right",
 PLAIN: Final = string.ascii_letters + string.digits + "+-=_.?,:()[]&@/*\u00e4\u00f6\u00fc\u00c4\u00d6\u00dc\u00df"        # not what mpv takes for a quote
 HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTRACT"}      # go on while they are held down
 CLOSES_IN: Final = 2.0          # seconds a window gets to close
+STARTS_IN: Final = 60.0         # ...and to take what it is told first, which is more than fits while it does not listen yet
 ANSWERS_IN: Final = 6.0         # ...and to do what it is told: a large picture takes a second or two to write
 MEASURED: Final = 720           # pixels a picture is wide while it is measured: a larger one takes too long
 # what can be measured of a picture: the ffmpeg filter that does it, and the number in what that says
@@ -90,12 +91,13 @@ class Window:
         finally:
             os.close(pipe)
             self._its.close()
-        self._mine.settimeout(CLOSES_IN)
+        self._mine.settimeout(STARTS_IN)
         for key in (*NAMED, *PLAIN):
             self._tell("keybind", key, f"{'repeatable ' if key in HELD else ''}script-message key {key}")
         for key in ("CLOSE_WIN", "Meta+w", "Meta+q"):
             self._tell("keybind", key, "quit")
         self._tell("observe_property", 1, "osd-dimensions")
+        self._mine.settimeout(CLOSES_IN)
         return self
 
     def __exit__(self, *_: object) -> None:

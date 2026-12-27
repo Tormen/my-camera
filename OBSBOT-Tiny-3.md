@@ -137,7 +137,9 @@ Not tried: nothing listens on its port here yet.
   Directional, Dual-Directional. **"In portrait mode, only Smart Omnidirectional is supported"**, so a
   camera on its side cannot be given the sound that is left alone.
 - **Which way its view goes** on its side, `rotate = 90`: a larger pan to the right edge of the picture (-3 to
-  6), a smaller tilt to the top edge (-39 to -77).
+  6), a smaller tilt to the top edge (-39 to -77). So again on 2026-12-28 (pan 4 to 11, tilt -108 to -90), roll reading 90.
+  Put up another way, looking down at tilt 0, a larger pan went to the bottom edge of the same picture and a larger tilt to
+  its left edge: a quarter turn further. What its roll reads then is not known; if it is 0, the roll says which way.
 - *Not proven:* on its side what it calls tilt is likely done by the wide motor around its base (130 degrees
   to each side), as the view then moves along the long side of its sensor. Against it: sent by angle, its
   tilt still ends at -59.

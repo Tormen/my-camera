@@ -191,6 +191,27 @@ framerate = 60
 config names none, the only camera plugged into USB; my-camera says so. With several plugged in, `live` opens the default
 one and shows over it which there are.
 
+## Several at once
+
+While `live` shows a camera, a still or a film of the same camera can be taken in another terminal, and the other way
+round. Whoever opens the camera first has it; the others take their picture from there:
+
+```
+my-camera live desk     -->  has the camera  -->  its window
+                                   |
+                                   +--> my-camera still desk
+                                   +--> my-camera film desk -- <command>
+```
+
+- **They get it as it is:** in the size the first one opened it, and up to 3 seconds later. Each turns it its own way.
+- **A film beside `live` has no sound,** as `live` has none, and says so. One beside a film has it.
+- **`live` closed meanwhile keeps the camera** until such a film or still is done. When a film that has the camera ends,
+  `live` opens the camera itself; a film beside it ends there too, with a WARNING.
+- **A still and `quality` share nothing:** the next one waits until they are done. `quality` itself waits for any other.
+- **A turn or a setting is for all of them:** there is one camera.
+
+The last six seconds of a shared picture lie in `shared/<camera>` in the state directory, for as long as it is open.
+
 ## What it keeps
 
 **The state directory** is `$DATA_BASE_DIR/<user>/my-camera` (without a site file
@@ -386,6 +407,13 @@ them; a control may list the packages it needs in `NEEDS`.
 recording of a real one, a network camera a stand-in on this machine, built from INSTAR's documentation.
 
 ## Learned
+
+### 2026-12-28 00:29  #FROM:ffmpeg 9.1 and an OBSBOT Tiny 3 on macOS, one picture written twice by `-f tee`
+
+- `tee` is no muxer that takes pictures as they come, so ffmpeg makes up those that are missing for the camera's rate, and a
+  Mac's camera counts as one of 1000000 a second: 1.2 million pictures in half a second, then a film of 0 KB. With
+  `-fps_mode vfr` the film is as it was with one output.
+- Read back as HLS in pieces of a second, by `-re -live_start_index -1`, the picture is 1.5 to 2 seconds behind.
 
 ### 2026-12-27 23:49  #FROM:an OBSBOT Tiny 3 used by two programs at once, a live picture and an `aim` that turned it
 

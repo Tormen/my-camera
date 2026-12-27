@@ -21,7 +21,7 @@ from typing import Final
 
 from live_view import Row, View
 from live_window import ESC, Window
-from my_camera import (LABEL, OPPOSITE, OUT, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
+from my_camera import (LABEL, OPPOSITE, OUT, SCRIPT_NAME, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
                        check_aim, check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, turned, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
@@ -291,6 +291,9 @@ class Steering:
             self._picture(key)
             if not self.then and (control := self._camera.control):
                 self._steer(control, key, ended)
+            if self.then and self._rec.needed():
+                self.then = None
+                self._say(f"another {SCRIPT_NAME} takes a film or a still from this picture: once that is done")
             if self.then:
                 return False
         except Err as e:
