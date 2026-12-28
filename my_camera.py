@@ -107,8 +107,9 @@ logitech.reach. None: [my-camera] default, or the only one plugged in. `live` sh
 there are when several are plugged in. <preset>: its number, or its label or the
 beginning of it; one with spaces in quotes.
 <what>=<value>: pan=30 tilt=-10 zoom=20 focus=28 focus=auto sharpness=75 white-balance=auto
-contrast=default, whatever the camera lets be set; for a picture size=3840x2160 or, at 60 a
-second, size=1920x1080@60, and rotate=0, 90, 180 or 270, too. It goes before the preset's.
+contrast=default, whatever the camera lets be set; settings=default: all of them, zoom and focus
+too, then what else is named. For a picture size=3840x2160 or, at 60 a second, size=1920x1080@60,
+and rotate=0, 90, 180 or 270, too. It goes before the preset's.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -225,6 +226,11 @@ class Setting:
     def now(self) -> str:
         """How it stands, in a word."""
         return "auto" if self.auto else self.words[int(self.value)] if 0 <= self.value < len(self.words) else number(self.value)
+
+    @property
+    def usual_now(self) -> bool:
+        """Whether it stands at its default: what the camera can set itself, it does."""
+        return self.value == self.usual if self.auto is None else self.auto
 
     @property
     def kept(self) -> Value:
@@ -1043,6 +1049,7 @@ class Preset:
     pose: Pose                  # what turns the camera to it: its angles, or the preset the camera keeps
     settings: Mapping[str, Value] = field(default_factory=dict[str, Value])     # zoom and focus not among them
     mode: str = ""              # its picture's, as Camera.mode has it
+    reset: bool = False         # every setting goes to its default first; typed, never kept
 
     def __str__(self) -> str:
         return f"{self.number or ''} {self.label}".strip()
@@ -1050,6 +1057,12 @@ class Preset:
     def names(self) -> list[str]:
         """What it holds, by name."""
         return [*self.pose.values(), *self.settings, *(["size"] if self.mode else [])]
+
+    def sets(self) -> str:
+        """What it sets, in a word or two for each."""
+        if len(names := self.names()) <= 3 and not self.pose.preset:
+            return ", ".join(names)
+        return ", ".join(filter(None, ("view" if self.pose.values() or self.pose.preset else "", "settings" if self.settings else "", "size" if self.mode else "")))
 
     def text(self, ranges: Mapping[Axis, Range]) -> str:
         """What it holds, in words."""
@@ -1290,12 +1303,14 @@ def asked_for(config: Config, camera: Camera, words: Sequence[str], verb: str) -
         if (rotate := "" if rotate == "0" else rotate) not in TRANSPOSE:
             raise Err("113", f"rotate={rotate}: 0, 90, 180 or 270, clockwise", 2)
         camera = camera.rotated(rotate)
-    new = given(camera, values)
+    if (settings := values.pop("settings", "default")) != "default":
+        raise Err("121", f"settings={settings}: only settings=default, which brings every setting to its default", 2)
+    new = dataclasses.replace(given(camera, values), reset="settings" in dict(pairs))
     if to and to.pose.preset and new.pose.values():
         raise Err("054", f"{verb}: {camera.name} turns to its own preset, or to an angle, not both", 2)
     if to:
-        new = dataclasses.replace(to, pose=dataclasses.replace(to.pose, **new.pose.values()), settings={**to.settings, **new.settings}, mode=new.mode or to.mode)
-    return camera.at(new.mode), new if new.names() and (new.pose.values() or new.settings) else None
+        new = dataclasses.replace(to, pose=dataclasses.replace(to.pose, **new.pose.values()), settings={**to.settings, **new.settings}, mode=new.mode or to.mode, reset=new.reset)
+    return camera.at(new.mode), new if new.pose.values() or new.settings or new.reset else None
 
 
 def as_saved(camera: Camera, hold: Mapping[str, str], now: Pose, settings: Sequence[Setting], was: Preset | None) -> Preset:
@@ -1332,9 +1347,29 @@ def range_text(r: Range) -> str:
     return f"{number(r.low)} to {number(r.high)}" + (f" {r.unit}" if r.unit else "") + (" or auto" if r.auto else "")
 
 
+def reset(camera: Camera, control: Control) -> None:
+    """Brings every setting of CAMERA, zoom and focus among them, to what the camera calls its default, and says what each was;
+    where it is turned to stays. A setting that did not go there is a WARNING."""
+    OUT.phase = f"while the settings of {camera.name} went back to their defaults"
+    before = {setting.name: setting for setting in control.settings()}
+    if not before:
+        raise Err("122", f"{camera.name}: nothing of it can be set from here", 2)
+    for its in before.values():
+        if not its.usual_now and not its.once:
+            control.set(its.name, True if its.auto is not None else its.usual)
+    now = control.settings()
+    changed = [f"{its.name} {before[its.name].now} -> {its.now}" for its in now if not its.once and its.now != before[its.name].now]
+    OUT.say(f"  {camera.name}: settings back to their defaults: {', '.join(changed) or 'they were there already'} [read back]")
+    if other := [f"{its.name} {its.now}, not {'auto' if its.auto is not None else dataclasses.replace(its, value=its.usual).now}"
+                 for its in now if not its.usual_now and not its.once]:
+        OUT.warn(f"{camera.name}: not all is at its default: {'; '.join(other)}", control.others())
+
+
 def go_to(camera: Camera, control: Control, to: Preset, *undone: str, clock: Clock = time) -> Pose:
     """Turns CAMERA to TO by what check_aim gave, and sets what else TO holds: where it then looks. Not there: `turn`'s error,
     with what stays UNDONE; a setting the camera does not take is a WARNING."""
+    if to.reset:
+        reset(camera, control)
     pose = turn(camera, control, to.pose, str(to), *undone, clock=clock) if to.pose.values() else steady(camera)
     if not to.settings:
         return pose
@@ -2351,6 +2386,7 @@ def complete(config: Config | None, words: Sequence[str]) -> list[str]:
         used = {word.partition("=")[0] for word in rest}
         found += [f"{name}=:{name} to a value" for name in (*names, "rotate")
                   if name not in used and (verb != "aim" or name not in ("size", "rotate"))]
+        found += ["settings=default:every setting to its default"] if "settings" not in used else []
     if verb == "film":
         found += ["--seconds:as many seconds", "--:film the command that follows"]
     if verb in ("film", "live") and camera and camera.other:
@@ -3782,7 +3818,9 @@ def t_instar_live_keys(w: World, check: Checks) -> None:
     check("live shows its own presets", t.shows("presets: key 1: door, key 3: 2"), t.seen())
     wait_for(lambda: "help" in w.over(), 20)
     t.type("h")
-    check("...and the numbers this camera has", wait_for(lambda: "1 to 8" in w.over(), 20), w.over())
+    check("...h too, each by its number: the camera keeps where it looks, nothing else", wait_for(lambda: re.search(
+        r"\}1\n[^\n]*\}preset door sets: view\n[^\n]*\}3\n[^\n]*\}preset 2 sets: view\n", w.over()) is not None, 20), w.over())
+    check("...and nothing to reset, as it lets no setting be changed", "}reset" not in w.over(), w.over())
     t.type("3")
     check("a number turns it there", t.shows("(preset 3 2) [read back: preset 3;"), t.seen())
     t.type("\x1b[C")
@@ -4394,7 +4432,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         f"}}{key}\n" in listed and f"}}{what}" in listed for key, what in (("z", "zoom 0 (0 to 100)"), ("f", "focus auto"), ("n", "contrast 50 (0 to 100)"),
                                                                     ("l", "flicker off"), ("m", "make a film"))) and "next setting" not in listed, listed)
     letters = [line[-1] for line in (listed or "").splitlines() if re.search(r"\}[A-Za-z]$", line)]
-    check("\"please sort keys\": as in the alphabet", letters == list("abBcdefghiklmnopqrsStTuxz"), (letters, listed))
+    check("\"please sort keys\": as in the alphabet", letters == list("abBcdefghiklmnopqrRsStTuxz"), (letters, listed))
     grey = "\\c&HA0A0A0&}"
     check("\"please always show a but then greyed out if inactive (and explain in () behind when its active)\"",
           f"{grey}auto (active for focus, exposure, white balance)" in (listed or "") and f"{grey}a\n" in (listed or ""), listed)
@@ -5369,7 +5407,7 @@ def t_live_preset_size(w: World, check: Checks) -> None:
     check("...and as it was set", wait_for(lambda: w.looks().get("picture 8") == 75, 20), w.looks())
     press("2")
     press("h")
-    check("h says which there are", wait_for(lambda: "recall a preset: 1 sleeves, 2 hopper" in w.over(), 20), w.over())
+    check("h says which there are", wait_for(lambda: all(line in w.over() for line in ("}preset sleeves sets: ", "}preset hopper sets: ")), 20), w.over())
     press("h")
     press(" ".join(("s", "3", *"big", "ENTER", *"size=1280x720", "ENTER")))
     check("single ones by name, as on the command line; a size is shown at once", wait_for(lambda: w.calls().count("-video_size 1280x720") == 1, 30)
@@ -5435,6 +5473,47 @@ def t_sizes_and_values(w: World, check: Checks) -> None:
     press("B")
     press("q")
     check("...nor has settings to try", p.communicate(timeout=60)[1] == "" and p.returncode == 0)
+
+
+def t_reset(w: World, check: Checks) -> None:
+    """2026-12-29: "please add a R(eset) to default settings", and of the keys h shows, with the presets' line cut off at the
+    window's edge: "where are the presets of settings ?"."""
+    w.usb_is(usb_state(20, -30))
+    stand = ("zoom=40", "focus=28", "exposure=50", "gain=30", "white-balance=5000", "contrast=25", "sharpness=75", "flicker=50-Hz")
+    def at_defaults(contrast: int = 50) -> bool:
+        now = w.looks()
+        return [now.get(key) for key in ("11", "8", "2", "picture 3", "picture 8", "picture 5")] == [0, 1, 2, contrast, 50, 3] and now.get("picture 11") != 0
+    set_so = w.run("aim", *stand)
+    check("all is set by hand", set_so.rc == 0 and not at_defaults(), (set_so.all(), w.looks()))
+    r = w.run("aim", "settings=default", "contrast=60")
+    check("settings=default brings all to the defaults, what else is named goes on from there", r.rc == 0 and at_defaults(60), (r.all(), w.looks()))
+    check("...it says what each was", "contrast 25 -> 50" in flat(r.out) and "zoom 40 -> 0" in flat(r.out) and "exposure 50 -> auto" in flat(r.out), r.out)
+    check("...a gain the camera then sets itself is no warning", "WARNING" not in r.err and "gain" not in r.out, r.all())
+    check("...and the camera is not turned", (w.looks()["pan"], w.looks()["tilt"]) == (20, -30), w.looks())
+    r = w.run("aim", "settings=5")
+    check.has("another value than default is refused", "ERROR 121", r.err)
+    w.run("aim", *stand)
+    w.preset("dvd-huellen (my-nimbie, my-plex)", Pose(4, -20, 0, 28), 2)
+    w.preset("hopper", Pose(0, -30), 1)
+    p = w.start("desk")
+    def says(words: str) -> bool:
+        return wait_for(lambda: words in w.over(), 20)
+    def press(*keys: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", " ".join(keys), 0o644)
+    says("\\fs17")
+    press("h")
+    check("h has a line for each preset, with what it sets", says("}preset dvd-huellen (my-nimbie, my-plex) sets: view") and "}preset hopper sets: pan, tilt" in w.over(), w.over())
+    wide = [(round(float(size) * 0.41 * len(words)), words) for size, words in re.findall(r"an7[^}]*\\fs([\d.]+)[^}]*\}(.+)", w.over())]
+    check("...a long one is in smaller letters: none is wider than its place, a letter being 0.41 of its height as the user's window drew it",
+          len(wide) > 25 and max(wide)[0] <= 426, wide)
+    check("...R among them", "}reset: every setting to its default" in w.over(), w.over())
+    press("R")
+    check("R does the same as settings=default", says("settings back to their defaults") and wait_for(at_defaults, 20), (w.looks(), w.over()))
+    check("...then has nothing to do", says("reset: every setting to its default (active once one is changed)"), w.over())
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("...and nothing went wrong", p.returncode == 0 and not err and "contrast 25 -> 50" in flat(out), (out, err))
 
 
 def t_live_better(w: World, check: Checks) -> None:
@@ -5638,12 +5717,13 @@ def t_completion_words(w: World, check: Checks) -> None:
         return [line.partition(":")[0] for line in w.run("diag", "complete", *words).out.splitlines()]
     check("the cameras, then the commands", offers()[:len(VERBS) + 2] == ["desk", "nimbie", *VERBS], offers())
     others = ["exposure=", "gain=", "white-balance=", "backlight=", "brightness=", "contrast=", "saturation=", "hue=", "sharpness=", "flicker="]
+    back = "settings=default"
     axes = ["pan=", "tilt=", "zoom=", "focus="]
     both = ["desk", "nimbie", "obsbot.tiny-3", "logitech.0991"]
-    for words, wanted in ((("still",), [*both, "hopper", "2", *axes, *others, "size=", "rotate="]), (("still", "nimbie"), []),
-                          (("-V", "film", "desk"), ["hopper", "2", *axes, *others, "size=", "rotate=", "--seconds", "--slow-mo", "--"]), (("list",), both),
-                          (("aim", "desk"), ["hopper", "2", *axes, *others]),
-                          (("aim", "pan=3"), [*axes[1:], *others]), (("desk", "2", "size=640x480"), [*axes, *others, "rotate=", "--slow-mo"]), (("save", "desk"), ["hopper", "2"]), (("quality",), [*both, "--try-settings", "--sample", "--samples"]),
+    for words, wanted in ((("still",), [*both, "hopper", "2", *axes, *others, "size=", "rotate=", back]), (("still", "nimbie"), []),
+                          (("-V", "film", "desk"), ["hopper", "2", *axes, *others, "size=", "rotate=", back, "--seconds", "--slow-mo", "--"]), (("list",), both),
+                          (("aim", "desk"), ["hopper", "2", *axes, *others, back]),
+                          (("aim", "pan=3"), [*axes[1:], *others, back]), (("desk", "2", "size=640x480"), [*axes, *others, "rotate=", back, "--slow-mo"]), (("save", "desk"), ["hopper", "2"]), (("quality",), [*both, "--try-settings", "--sample", "--samples"]),
                           (("quality", "desk"), ["nimbie", "--try-settings", "--sample", "--samples"])):
         check(f"after {' '.join(words)}", offers(*words) == wanted, offers(*words))
     check("no camera is asked for it: macOS says which there are", set(w.calls().splitlines()) == {"ffmpeg -hide_banner -f avfoundation -list_devices true -i "}, w.calls())
@@ -5811,7 +5891,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_keys_rotated, t_live_window_keys, t_live_late, t_live_slow_window, t_slow_mo, t_quality, t_quality_samples, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_shared_beside_live, t_shared_beside_film, t_shared_ends, t_shared_waits, t_shared_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
-    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_sizes_and_values, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
+    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_sizes_and_values, t_reset, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 

@@ -9,7 +9,6 @@ import os
 import re
 import select
 import termios
-import textwrap
 import time
 import tty
 from collections.abc import Callable, Mapping, Sequence
@@ -22,7 +21,7 @@ from typing import Final
 from live_view import Row, View
 from live_window import ESC, Window
 from my_camera import (LABEL, OPPOSITE, OUT, SCRIPT_NAME, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
-                       check_aim, check_label, go_to, number, pose_from, program, run_tool, save_view, to_hold, turned, with_plugged)
+                       check_aim, check_label, go_to, number, pose_from, program, reset, run_tool, save_view, to_hold, turned, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
@@ -245,9 +244,11 @@ class Steering:
     def _all_keys(self) -> list[Row]:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
         first, then the letters as in the alphabet."""
-        found = [Row(ARROWS, "cursor keys: move the camera"), Row(
-            f"1 to {self._last}", "recall a preset" + (f": {there}" if (there := textwrap.shorten(", ".join(
-                str(preset) for preset in self._camera.presets.all() if preset.number <= 9), 70, placeholder=" ...")) else ""), active="" if there else "once s saved one"), Row("s", "save how it is now, or some of it, as a preset")] if self._turns() else []
+        kept = [preset for preset in self._camera.presets.all() if preset.number <= self._last] if self._turns() else []
+        found = [Row(ARROWS, "cursor keys: move the camera"), *(Row(
+            f"{preset.number}", f"preset {preset.label or preset.number} sets: {preset.sets()}") for preset in kept), *([] if kept else [
+                Row(f"1 to {self._last}", "recall a preset", active="once s saved one")]), Row(
+                    "s", "save as a preset: all, or only the view or the settings")] if self._turns() else []
         if self._settings:
             now = self._now()
             found += [Row(CHOOSES[setting.name], str(setting), chosen=setting is now, active=once(setting)) for setting in self._settings]
@@ -261,9 +262,10 @@ class Steering:
             fps = self._camera.toggled().picture.about().framerate
             found.append(Row("o", f"slow-mo: {'off' if self._camera.slow_mo else 'on'}, {fps} pictures a second"))
         found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
+                *([Row("R", "reset: every setting to its default", active="" if any(not setting.usual_now for setting in self._settings if not setting.once) else "once one is changed")] if self._settings else []),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
                 Row("t", "take a picture"), Row("c", "choose another camera"), Row("S", "choose the size of the picture"),
-                Row(":", "type what to set, as on the command line: sharpness=75"), *([Row("B", "look for the best settings, about a minute")] if self._settings else []), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
+                Row(":", "type what to set, as on the command line"), *([Row("B", "look for the best settings, about a minute")] if self._settings else []), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
         return sorted(found, key=lambda row: (row.key.lower(), row.key.isupper()) if row.key.isalpha() else ("", False))
 
     def next(self, ended: Callable[[], bool]) -> bool:
@@ -458,6 +460,12 @@ class Steering:
                 control.correct(step)
         elif self._digit.fullmatch(key):
             self._recall(key)
+        elif key == "R":
+            try:
+                reset(self._camera, control)
+                self._view.set(said="settings back to their defaults")
+            finally:
+                self._show_settings()
         elif self._settings and (key in (*MORE, "-", "a", "d") or key in CHOOSES.values()):
             self._change(control, key)
 

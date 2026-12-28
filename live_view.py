@@ -25,6 +25,7 @@ LINE: Final = 26                    # from one line of text to the next
 SMALL: Final = 17                   # the letters of the line that says how all is set, and
 WIDTH: Final = 6.6                  # at most how wide one of them is, taken over a line (measured: 6.5)
 STEPS: Final = "+/-"                # the keys that change the chosen one, written before it
+LETTER: Final = 0.45               # at most how wide a letter is of its height, taken over a line
 GAP: Final = "  "                  # between two settings there
 EDGE: Final = 5                     # what stays free left and right of them
 
@@ -132,8 +133,10 @@ def drawn(shown: Shown, wide: int) -> str:
             if row.chosen:
                 found.append(box(left, top + n * line - 1, width, line, MARKED, "30"))
             does = f"{row.does} (active {row.active})" if row.active else row.does
-            found += [text(left + 80, top + n * line, 9, [row.key], GREY if row.active else YELLOW, min(22, line - 1)),
-                      text(left + 94, top + n * line, 7, [does], GREY if row.active else WHITE, min(22, line - 1))]
+            size = min(22, line - 1)
+            fits = min(size, (width - 94 - EDGE) / (LETTER * len(does)))      # a long one in smaller letters, none cut off
+            found += [text(left + 80, top + n * line, 9, [row.key], GREY if row.active else YELLOW, size),
+                      text(left + 94, top + n * line + (size - fits) / 2, 7, [does], GREY if row.active else WHITE, round(fits, 1))]
     return "\n".join(found)
 
 

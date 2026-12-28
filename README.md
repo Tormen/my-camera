@@ -81,8 +81,9 @@ logitech.reach. None: [my-camera] default, or the only one plugged in. `live` sh
 there are when several are plugged in. <preset>: its number, or its label or the
 beginning of it; one with spaces in quotes.
 <what>=<value>: pan=30 tilt=-10 zoom=20 focus=28 focus=auto sharpness=75 white-balance=auto
-contrast=default, whatever the camera lets be set; for a picture size=3840x2160 or, at 60 a
-second, size=1920x1080@60, and rotate=0, 90, 180 or 270, too. It goes before the preset's.
+contrast=default, whatever the camera lets be set; settings=default: all of them, zoom and focus
+too, then what else is named. For a picture size=3840x2160 or, at 60 a second, size=1920x1080@60,
+and rotate=0, 90, 180 or 270, too. It goes before the preset's.
 <base>: <films>/<YYYY-MM-DD>/<HHMMSS>-<camera>.
 Network cameras (picture = rtsp, control = instar): built from INSTAR's documentation,
 not tried on a real one yet.
@@ -133,6 +134,10 @@ many pictures a second as it can: an OBSBOT Tiny 3 120, a Logitech Reach or MX B
 `picture_macos.py`; `slow-mo` in its section says it for another one). The film runs as fast as life, with its sound and its
 times; played slowly it shows what is too quick for the eye: `mpv --speed=0.25 <film>`. A Reach films without its own
 microphone then, which gives only noise; another one in `sound` is kept.
+
+**Back to the defaults.** `my-camera aim obsbot settings=default`, or `R` in `live`, brings every setting to what the camera
+calls its default: what it can set itself it then does. It is done before all else that is named: `settings=default contrast=60`
+changes the contrast after it, and a preset still sets what it holds. The camera does not turn.
 
 **Size and settings are the same everywhere.** What the command line takes behind the camera, `still`, `film`, `live` and
 `aim` alike, the key `:` takes in `live`: a preset, and values that go before it. `list <camera>` shows the sizes the camera
@@ -274,12 +279,13 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | key | what it does |
 |---|---|
 | cursor keys | turn the view that way while they are held; the edges in the config's `pan` and `tilt` say which angle that is: without them it may go the other way |
-| `1` to `9` | recall that preset; for one with another size the camera is opened anew, a film under way is ended and kept |
+| `1` to `9` | recall that preset, `h` lists each with what it sets: the view, the settings, the size; for one with another size the camera is opened anew, a film under way is ended and kept |
 | `s`, then `1` to `9` | save a preset under that number. Its label is asked: Return for none. Then what it is to set: `a` all, `v` only the view, `p` only the picture, or names as for `save`: `pan tilt`, `all size=3840x2160`; Return: all, or for one that is there what it did. Esc saves nothing. One with a size is shown in it at once |
 | `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |
 | `+` `-` | more or less of it; what the camera set by itself is set by hand from then on. A value the camera does not take is said: an OBSBOT sets its gain itself while its exposure is automatic |
 | `a` | the camera sets it by itself, or it is set by hand; focus, brightness and colours then stay as the camera had them: that takes some seconds, as the value is looked for in the picture |
 | `d` | its default, as the camera has it |
+| `R` | reset: every setting to its default, zoom and focus too; the way the camera looks, the size of the picture and how it is turned stay. The terminal says what each was before |
 | `c` | show the cameras that are there: `1` to `9`, or cursor keys and Return, show another one in place of this one; Esc or `c` stays. With several plugged in and none named, `live` begins with it. A film under way is ended and kept |
 | `o` | slow motion on, or off again: the camera is opened anew, a film under way is ended and kept |
 | `S` | choose the size of the picture, among those the camera has, as with `c`: it is opened anew in that size |
