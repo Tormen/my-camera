@@ -237,7 +237,8 @@ A setting the camera makes itself is kept as `auto`. A size goes with the still,
 the preset; `aim` cannot give it. `save` tries it first: one the camera does not have is not saved.
 
 A preset has a number and, if you like, a label, and is called by either, or by what its label alone begins with:
-`my-camera live small`. `save hopper` takes the lowest free number; `save 3` needs no label. Saving over one keeps
+`my-camera live small`. So `save small` makes no second one beside it: it says to save over that one by its
+number, or to take another label. `save hopper` takes the lowest free number; `save 3` needs no label. Saving over one keeps
 what it holds, with the values of now, and says what it was; an axis that still stands there, to 1 degree,
 keeps its number, as some cameras stop 1 degree off. A still, film or live picture that names a
 preset opens the picture first, then turns, and only once the camera has arrived is the still taken or

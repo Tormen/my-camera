@@ -51,8 +51,8 @@ if TYPE_CHECKING:
     from quality import Quality, Tried
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.19"
-SCRIPT_COMMIT: Final = "4f643d246f"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.21"
+SCRIPT_COMMIT: Final = "6983ad7acc"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
@@ -1211,6 +1211,9 @@ def check_label(config: Config, presets: Presets, number: int, label: str) -> No
     if (other := presets.get(label)) and other.number != number:
         raise Err("079", f"save: {label} is the label of preset {other.number}: nothing was saved", 2,
                   f"presets: {presets.names()}")
+    if not other and (begun := [preset for preset in presets.begun(label) if preset.number != number]):
+        raise Err("120", f"save: {label}: preset {begun[0]} begins so: nothing was saved", 2,
+                  f"save over it by its number, {begun[0].number}, or take another label")
 
 
 GROUPS: Final = {"all": "where it looks, and how its picture is set", "view": "only where it looks: pan, tilt, zoom, focus",
@@ -5288,6 +5291,22 @@ def t_save(w: World, check: Checks) -> None:
     check.has("a preset file that is none is named", "[1] ERROR 036 [1]: ", w.run("aim", "hopper").all())
 
 
+def t_save_begins_alike(w: World, check: Checks) -> None:
+    """2026-12-27 23:06: `aim obsbot dvd` had found "dvd-huellen (my-nimbie, my-plex)", and `save obsbot dvd ...` made a third
+    preset, dvd, without a word."""
+    w.preset("hopper", HOPPER)
+    w.preset("dvd-huellen (my-nimbie, my-plex)", HOPPER, 2)
+    r = w.run("save", "desk", "dvd", "all", "brightness=70")
+    check.has("a label another begins with is an ERROR that says how to save over that one", "[2] ERROR 120 [2]: save: dvd: preset "
+              "2 dvd-huellen (my-nimbie, my-plex) begins so: nothing was saved", flat(r.all()))
+    check.has("...that is, by its number", "save over it by its number, 2, or take another label", flat(r.all()))
+    check("...and makes none", w.presets() == ["1 hopper", "2 dvd-huellen (my-nimbie, my-plex)"], w.presets())
+    check("by its number it is saved over, and keeps its label", w.run("save", "desk", "2", "all", "brightness=70").rc == 0
+          and w.presets() == ["1 hopper", "2 dvd-huellen (my-nimbie, my-plex)"], w.presets())
+    check("a longer label than one that is there is a new preset", w.run("save", "desk", "hopper2", "view").rc == 0
+          and w.presets()[-1] == "3 hopper2", w.presets())
+
+
 def t_presets_hold(w: World, check: Checks) -> None:
     """2026-12-27: "please introduce named settings presets ... and call the one for the osbot "dvd-huellen (my-nimbie,
     my-plex)"", and: "to ONLY be able to move the camera without touching the other settings"."""
@@ -5792,7 +5811,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_keys_rotated, t_live_window_keys, t_live_late, t_live_slow_window, t_slow_mo, t_quality, t_quality_samples, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_shared_beside_live, t_shared_beside_film, t_shared_ends, t_shared_waits, t_shared_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
-    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_presets_hold, t_live_preset_size, t_sizes_and_values, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
+    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_sizes_and_values, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 
