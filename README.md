@@ -274,7 +274,7 @@ as the config's `rotate` turns it; the key `r` and `rotate=` on the command line
 the camera is put up: turn it a little and see which way the view goes.
 
 **The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
-over the picture. A line at its foot says how all is set now, the key of each yellow; what `+` and `-` change stands on blue, behind `+/-`:
+over the picture. Its size, and how many pictures come in a second, stand in its top left corner (`S` changes it). A line at its foot says how all is set now, the key of each yellow; what `+` and `-` change stands on blue, behind `+/-`:
 
 | key | what it does |
 |---|---|

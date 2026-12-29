@@ -93,6 +93,7 @@ class Shown:
     quarters: int = 0                       # the picture is shown turned by
     presets: Sequence[str] = ()             # which key recalls which view
     settings: Sequence[Row] = ()            # how all that a key changes stands now
+    size: str = ""                          # of the picture, and how many come in a second
     asked: str = ""                         # a question, in place of them
     said: str = ""                          # what the last key did
     keys: Sequence[Row] = ()                # every key, while they are asked for
@@ -104,11 +105,13 @@ def drawn(shown: Shown, wide: int) -> str:
     """SHOWN for a picture WIDE by HIGH, in ASS."""
     found: list[str] = []
     if not shown.text:
-        shown = replace(shown, ranges=None, settings=(), presets=())
+        shown = replace(shown, ranges=None, settings=(), presets=(), size="")
     if shown.ranges is not None:
         found += angles(shown.pose, shown.ranges, shown.quarters, wide)
     if shown.filming:
         found.append(text(wide - 14, 14, 9, ["filming"], RED))
+    if shown.size and not shown.keys:                       # they say it too, with the key that changes it
+        found.append(text(14, 14, 7, [shown.size], size=SMALL))
     bottom = HIGH - 14
     if shown.asked:
         found.append(text(wide / 2, bottom, 2, [shown.asked]))

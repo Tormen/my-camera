@@ -4461,6 +4461,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         "+/- zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
         "flicker off \u2190\u2191\u2193\u2192 move slow-mo off rotate 90 Text off help"), line())
     check("without -V no angles lie over it", "to go" not in w.over(), w.over())
+    check("\"Where do I see the resolution in live view ?\": in its top left corner", re.search(r"an7\\pos\(14,14\)[^}]*\}1080x1920@30", w.over()) is not None, w.over())
     check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
     press("h")
     listed = says("}turn the picture: rotate 90") and w.over()
@@ -4476,6 +4477,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         "recall a preset (active once s saved one)", "gain 19 (active once exposure is by hand)", "zoom: default (active once changed)")), listed)
     check("...and only those", (listed or "").count(grey) == 8, ((listed or "").count(grey), listed))
     press("f")
+    check("...and with S among the keys, in place of the corner", "}choose the size of the picture, now 1080x1920@30" in (listed or "")
+          and "}1080x1920@30" not in (listed or ""), listed)
     check("a setting chosen while they are shown: they say what + - a d do to it now", says("}focus: by hand") and "}focus: more, less" in w.over(), w.over())
     press("h")
     check("...and h again takes them away", stands("rotate 90 Text off help"), line())

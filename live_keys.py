@@ -224,7 +224,7 @@ class Steering:
     def _show_settings(self) -> None:
         """What can be changed, as it stands now, and which of it + and - change."""
         self._settings = self._camera.control.settings() if self._camera.control else []
-        self._view.set(asked="", settings=[
+        self._view.set(asked="", size=self._size(), settings=[
             *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now(), once(setting)) for setting in self._settings),
             *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), *([Row("o", "slow-mo", "on" if self._camera.slow_mo else "off")] if self._camera.other else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
         if self._view.shown.keys:
@@ -240,6 +240,10 @@ class Steering:
     def _rotate(self) -> int:
         """By how much the camera's own picture is turned here, clockwise."""
         return (int(self._camera.rotate or 0) + self._quarters * 90) % 360
+
+    def _size(self) -> str:
+        """The size of its picture as the config turns it, and how many come in a second; "": the camera picks."""
+        return "@".join(filter(None, (self._camera.size(), self._camera.picture.about().framerate))) if self._camera.size() else ""
 
     def _all_keys(self) -> list[Row]:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
@@ -264,7 +268,7 @@ class Steering:
         found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
                 *([Row("R", "reset: every setting to its default", active="" if any(not setting.usual_now for setting in self._settings if not setting.once) else "once one is changed")] if self._settings else []),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
-                Row("t", "take a picture"), Row("c", "choose another camera"), Row("S", "choose the size of the picture"),
+                Row("t", "take a picture"), Row("c", "choose another camera"), Row("S", "choose the size of the picture" + (f", now {its}" if (its := self._size()) else "")),
                 Row(":", "type what to set, as on the command line"), *([Row("B", "look for the best settings, about a minute")] if self._settings else []), Row("T", f"text over the picture: {'off' if self._view.shown.text else 'on'}"), Row("h", "hide these keys"), Row("q", "close")]
         return sorted(found, key=lambda row: (row.key.lower(), row.key.isupper()) if row.key.isalpha() else ("", False))
 
