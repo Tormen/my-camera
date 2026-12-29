@@ -122,6 +122,19 @@ class Keys:
             OUT.part("\n")
 
 
+# a film begins between two whole pictures, and nothing is known of it before the first: up to a second of 4K, which is more
+# than the 5 MB ffmpeg looks through by itself
+TO_ITS_FIRST: Final = ("-probesize", "500M", "-analyzeduration", "60M")
+
+
+def with_name(size: str) -> str:
+    """SIZE, WIDTHxHEIGHT, behind the name people know it by, after its shorter side: "4K 2160x3840", "1080p 1920x1080"; "" stays."""
+    if not size:
+        return ""
+    lines = min(int(side) for side in size.split("x"))
+    return f"{'4K' if lines == 2160 else f'{lines}p'} {size}"
+
+
 @dataclass(frozen=True)
 class Kept:
     """What stays the same in the picture when a setting is taken by hand."""
@@ -243,7 +256,7 @@ class Steering:
 
     def _size(self) -> str:
         """The size of its picture as the config turns it, and how many come in a second; "": the camera picks."""
-        return "@".join(filter(None, (self._camera.size(), self._camera.picture.about().framerate))) if self._camera.size() else ""
+        return "@".join(filter(None, (with_name(self._camera.size()), self._camera.picture.about().framerate))) if self._camera.size() else ""
 
     def _all_keys(self) -> list[Row]:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
@@ -340,7 +353,7 @@ class Steering:
 
     def _show_offered(self) -> None:
         sizes = self._sizes_offered()
-        rows = [Row(f"{n}" if n <= 9 else "", " ".join(filter(None, (*(() if sizes else (camera.name, f"({camera.model})")), camera.size(),
+        rows = [Row(f"{n}" if n <= 9 else "", " ".join(filter(None, (*(() if sizes else (camera.name, f"({camera.model})")), with_name(camera.size()) if sizes else camera.size(),
                                                                       (fps := camera.picture.about().framerate) and f"{fps} fps"))),
                     chosen=n == self._marked + 1) for n, camera in enumerate(self._offered, 1)]
         self._view.set(keys=rows, asked=f"which {'size' if sizes else 'camera'}? 1 to {min(9, len(rows))}, or \u2191 \u2193 and Return (later: {'S' if sizes else 'c'})")
@@ -437,7 +450,7 @@ class Steering:
         file = part.with_name(part.name.replace(".part.ts", ".mp4"))
         under_way = file.with_suffix(".part.mp4")       # by its own name only once it is whole
         try:
-            done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-display_rotation:v:0", f"{-90 * self._quarters}",
+            done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", *TO_ITS_FIRST, "-display_rotation:v:0", f"{-90 * self._quarters}",
                          "-i", os.fspath(part), "-c", "copy", "-movflags", "+faststart", os.fspath(under_way)], "the film as it came, in an .mp4", limit=None)
             if done.returncode:
                 raise Err("094", f"{self._camera.name}: no .mp4 of the film [{done.returncode}]", 1, *done.stderr.splitlines()[:2], f"as it came: {part}")

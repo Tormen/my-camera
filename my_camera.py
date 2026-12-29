@@ -51,8 +51,8 @@ if TYPE_CHECKING:
     from quality import Quality, Tried
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.24"
-SCRIPT_COMMIT: Final = "5fc554b441"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.23"
+SCRIPT_COMMIT: Final = "129127bfe0"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
@@ -4461,7 +4461,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         "+/- zoom 0 focus auto exposure auto gain 19 white balance auto backlight 9 brightness 50 contrast 50 saturation 50 hue 50 sharpness 50 "
         "flicker off \u2190\u2191\u2193\u2192 move slow-mo off rotate 90 Text off help"), line())
     check("without -V no angles lie over it", "to go" not in w.over(), w.over())
-    check("\"Where do I see the resolution in live view ?\": in its top left corner", re.search(r"an7\\pos\(14,14\)[^}]*\}1080x1920@30", w.over()) is not None, w.over())
+    check("\"Where do I see the resolution in live view ?\": in its top left corner", re.search(r"an7\\pos\(14,14\)[^}]*\}1080p 1080x1920@30", w.over()) is not None, w.over())
     check("a cursor key turns the camera", (press("RIGHT"), wait_for(lambda: w.looks()["pan"] > 0.5, 20))[1], w.looks())
     press("h")
     listed = says("}turn the picture: rotate 90") and w.over()
@@ -4477,8 +4477,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         "recall a preset (active once s saved one)", "gain 19 (active once exposure is by hand)", "zoom: default (active once changed)")), listed)
     check("...and only those", (listed or "").count(grey) == 8, ((listed or "").count(grey), listed))
     press("f")
-    check("...and with S among the keys, in place of the corner", "}choose the size of the picture, now 1080x1920@30" in (listed or "")
-          and "}1080x1920@30" not in (listed or ""), listed)
+    check("...and with S among the keys, in place of the corner", "}choose the size of the picture, now 1080p 1080x1920@30" in (listed or "")
+          and "}1080p 1080x1920@30" not in (listed or ""), listed)
     check("a setting chosen while they are shown: they say what + - a d do to it now", says("}focus: by hand") and "}focus: more, less" in w.over(), w.over())
     press("h")
     check("...and h again takes them away", stands("rotate 90 Text off help"), line())
@@ -4561,6 +4561,8 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     press("m")
     check("...and m again ends that: an .mp4, turned as the picture was seen", says("film kept: ") and wait_for(lambda: bool(w.film("mp4")), 20)
           and "-display_rotation:v:0 -90 -i" in w.calls(), (w.films(), w.calls()))
+    # 2026-12-29, a 4K film of 77 s whose first whole picture came after 5.6 MB: "dimensions not set", and it stayed a .part.ts
+    check("...however late its first whole picture comes", re.search(r"-probesize 500M -analyzeduration 60M .*-i ", w.calls()) is not None, w.calls())
     press("s")
     check("s asks in the window too", says("save as 1 to 9"), w.over())
     press("1", "d", "e", "s", "k", "SPACE", "(", "2", ",", ")", "ENTER", "a", "ENTER")
@@ -5444,6 +5446,7 @@ def t_live_preset_size(w: World, check: Checks) -> None:
     press("1")
     check("it comes in its size", wait_for(lambda: w.calls().count("-video_size 3840x2160") == 1, 20), w.calls())
     check("...and as it was set", wait_for(lambda: w.looks().get("picture 8") == 75, 20), w.looks())
+    check("\"please also display the shortname like 4k there\"", wait_for(lambda: re.search(r"an7\\pos\(14,14\)[^}]*\}4K (3840x2160|2160x3840)@30", w.over()) is not None, 20), w.over())
     press("2")
     press("h")
     check("h says which there are", wait_for(lambda: all(line in w.over() for line in ("}preset sleeves sets: ", "}preset hopper sets: ")), 20), w.over())
@@ -5535,7 +5538,7 @@ def t_sizes_and_values(w: World, check: Checks) -> None:
     check("the camera alone, without `live`: its picture, in the size asked for", says("\\fs17") and opened() == ["1280x720@30"], (w.over(), w.calls()))
     press("S")
     check("S shows the sizes the camera has, this one marked", says("which size? 1 to 7, or ") and all(words in w.over() for words in (
-        "}2160x3840 30 fps", "}1080x1920 60 fps", "}360x640 30 fps")) and "obsbot" not in w.over(), w.over())
+        "}4K 2160x3840 30 fps", "}1080p 1080x1920 60 fps", "}360p 360x640 30 fps")) and "obsbot" not in w.over(), w.over())
     press("1")
     check("its number shows it in that", wait_for(lambda: opened() == ["1280x720@30", "3840x2160@30"], 30) and says("\\fs17"), w.calls())
     press("S", "S")
