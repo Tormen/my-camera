@@ -692,12 +692,13 @@ class Camera:
         return dataclasses.replace(everyday, picture=cast(AnySize, everyday.picture).at(size, framerate))
 
     def mode_of(self, typed: str) -> str:
-        """The mode TYPED, <width>x<height> or that and @<pictures a second>, means; without that: as many as every day."""
+        """The mode TYPED, <width>x<height> or that and @<pictures a second>, means; without that: as many as now, or as it has in that size."""
         its = SIZE.fullmatch(typed)
         if not its:
             raise Err("109", f"size={typed}: it takes WIDTHxHEIGHT, as the camera sends it, not turned; with @60 for 60 pictures a second", 2)
-        everyday = self.toggled() if self.slow_mo else self
-        return " ".join(filter(None, (its[1], its[2] or everyday.picture.about().framerate)))
+        everyday = (self.toggled() if self.slow_mo else self).picture.about().framerate
+        most = next((rate for size, _, rate in (mode.partition(" ") for mode in ([] if its[2] else self.modes())) if size == its[1]), "")
+        return " ".join(filter(None, (its[1], its[2] or min(filter(None, (everyday, most)), key=float, default=""))))
 
     def modes(self) -> list[str]:
         """Those its picture can come in, asked of the camera; none: not known."""
@@ -1953,6 +1954,36 @@ def record(take: Take, site: Site, films: Path | None) -> int:
     return rc
 
 
+def size_left(state: Path, camera: Camera) -> Path:
+    """The file below STATE that holds the size CAMERA's live picture was left in; none: the config's."""
+    return state / "windows" / f"{camera.name}.size"
+
+
+def as_left(state: Path, camera: Camera) -> Camera:
+    """CAMERA with its picture in the size `live` last showed it in, if it still offers that; else as it is."""
+    try:
+        mode = size_left(state, camera).read_text().strip()
+        size, _, framerate = mode.partition(" ")
+        if any(size == its and float(framerate or 0) <= float(most) for its, _, most in (one.partition(" ") for one in camera.modes())):
+            return camera.at(mode)
+    except (OSError, ValueError, Err):                  # never left in another, or it does not say what it offers now
+        pass
+    return camera
+
+
+def leave(config: Config, state: Path, camera: Camera) -> None:
+    """Writes down the size CAMERA's live picture has now, for `as_left`. It is no reason to end when that cannot be written."""
+    file, usual = size_left(state, camera), config.camera(camera.name)
+    if camera.slow_mo:                                  # a way to film, chosen anew each time
+        return
+    with contextlib.suppress(OSError):
+        if usual and usual.mode() == camera.mode():
+            file.unlink(missing_ok=True)
+        else:
+            file.parent.mkdir(exist_ok=True)
+            write_atomic(file, camera.mode() + "\n", 0o600)
+
+
 def live(config: Config, site: Site, camera: Camera, to: Preset | None, choose: bool) -> int:
     """Shows CAMERA's picture in a window, or that of another one chosen there, until it is closed. CHOOSE: which cameras
     there are lies over the first picture."""
@@ -2027,11 +2058,12 @@ def live_one(config: Config, site: Site, camera: Camera, to: Preset | None, choo
             return closed()
         if not rec.wait_first_picture(left):
             return None
+        leave(config, site.state(), camera)
         if to and turning:
             go_to(camera, turning, to, "its window was closed again", clock=view)
         OUT.phase = f"while {name} was shown live"
         OUT.say(f"  {name}: live, until its window is closed (q)")
-        with Steering(terminal(), config, camera, ranges, view, window, rec) as steering:
+        with Steering(terminal(), config, site.state(), camera, ranges, view, window, rec) as steering:
             if choose:
                 steering.offer()
             if better is not None:
@@ -2221,6 +2253,10 @@ def cmd_take(config: Config, site: Site, call: Call) -> int:
         config = dataclasses.replace(config, default=next(iter(config.plugged)))    # some picture for the choice to lie over
     camera, rest = pick(config, call.words)
     camera, to = asked_for(config, camera, rest, call.verb)
+    if call.verb == "live" and not (to and to.mode or any(word.startswith("size=") for word in rest)):
+        camera, usual = as_left(site.state(), camera), camera
+        if camera is not usual:
+            OUT.say(f"  {camera.name}: in {camera.mode().replace(' ', '@')}, as it was left; the key S chooses another size")
     if call.slow_mo and not camera.slow_mo:
         camera = camera.toggled()
     if call.verb == "live":
@@ -5418,6 +5454,55 @@ def t_live_preset_size(w: World, check: Checks) -> None:
     check("one without a size leaves that alone", p.returncode == 0 and not err and w.calls().count("-video_size") == 3 and "(preset 2 hopper)" in flat(out), (out, err, w.calls()))
 
 
+def live_sizes(w: World, *words: str, keys: Sequence[str] = ()) -> tuple[list[str], str]:
+    """The size of each picture `live` WORDS opened until q, with KEYS pressed that open it anew, and what it said."""
+    def press(some: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", some, 0o644)
+    for file in ("over", "calls"):
+        (w.folder / file).unlink(missing_ok=True)
+    p = w.start("live", *words)
+    wait_for(lambda: "sharpness" in w.over(), 20)
+    if keys:
+        press(" ".join(keys))
+        wait_for(lambda: w.calls().count("-video_size") == 2, 20)
+    press("q")
+    out, err = p.communicate(timeout=60)
+    return [f"{size}@{rate}" for rate, size in re.findall(r"-framerate (\d+) -video_size (\d+x\d+)", w.calls())], out + err
+
+
+def t_live_as_left(w: World, check: Checks) -> None:
+    """2026-12-29, with pictures of its window: "1. my-camera live 2. 2 3. q + restart as my-camera live": the preset's 4K was
+    gone after that, all else of it was still there."""
+    w.preset("hopper", Pose(0, -30), 1)
+    write_atomic(w.state / "presets" / "desk" / "2.json", json.dumps({"label": "dvd-huellen", "pan": 4, "tilt": -20, "size": "3840x2160 30"}), 0o600)
+    came, said = live_sizes(w, "desk", keys=["2"])
+    check("the preset opens it anew", came[1:] == ["3840x2160@30"] and came[0] != came[1], (came, said))
+    came, said = live_sizes(w, "desk")
+    check("after q the next live is in the size it was left in", came == ["3840x2160@30"], (came, said))
+    check.has("...and says so", "desk: in 3840x2160@30, as it was left; the key S chooses another size", flat(said))
+    came, said = live_sizes(w, "desk", "hopper")
+    check("a preset without a size leaves that alone", came == ["3840x2160@30"], (came, said))
+    (w.folder / "calls").unlink()
+    r = w.run("still", "desk")
+    check("a still goes by the config", r.rc == 0 and "-video_size" in w.calls() and "3840x2160" not in w.calls(), (r.all(), w.calls()))
+
+
+def t_live_left_at_60(w: World, check: Checks) -> None:
+    """What `live` keeps of the size, and when it does not."""
+    kept = w.state / "windows" / "desk.size"
+    kept.parent.mkdir(parents=True)
+    write_atomic(kept, "5000x4000 30\n", 0o600)
+    usual, said = live_sizes(w, "desk")
+    check("a size the camera does not have, no longer or not at this plug, is not asked of it", len(usual) == 1 and usual != ["5000x4000@30"] and "WARNING" not in said, (usual, said))
+    check("in the config's size nothing is kept: a new one there counts at once", not kept.exists())
+    came, said = live_sizes(w, "desk", "size=1280x720@60")
+    check("a size named goes before all, and is then the one it was left in", came == ["1280x720@60"] and "as it was left" not in said
+          and kept.read_text() == "1280x720 60\n", (came, said))
+    came, said = live_sizes(w, "desk", keys=[":", *"size=3840x2160", "ENTER"])
+    check("from 60 pictures a second to a size that has 30: those", came == ["1280x720@60", "3840x2160@30"] and "WARNING" not in said, (came, said))
+
+
 def t_sizes_and_values(w: World, check: Checks) -> None:
     """2026-12-27: "the resolution is also chosable in live and on CLI right ? ALL needs to be possible in live and on CLI
     please and make [live] optional. just my-camera osbot suffices"."""
@@ -5891,7 +5976,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_keys_rotated, t_live_window_keys, t_live_late, t_live_slow_window, t_slow_mo, t_quality, t_quality_samples, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_shared_beside_live, t_shared_beside_film, t_shared_ends, t_shared_waits, t_shared_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
-    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_sizes_and_values, t_reset, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
+    t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_live_as_left, t_live_left_at_60, t_sizes_and_values, t_reset, t_live_better, t_save_again, t_save_past_its_range, t_bounds,
     t_wrong_use, t_command_does_not_start,
     t_verbosity, t_help, t_version, t_venv, t_completion, t_completion_words, t_completion_on_tab, t_unexpected, t_run_tests, t_run_tests_all_reported)
 

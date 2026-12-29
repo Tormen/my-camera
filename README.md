@@ -143,7 +143,7 @@ changes the contrast after it, and a preset still sets what it holds. The camera
 `aim` alike, the key `:` takes in `live`: a preset, and values that go before it. `list <camera>` shows the sizes the camera
 has, the key `S` offers them. `my-camera still obsbot dvd contrast=0`, `my-camera film obsbot size=1920x1080@60 --seconds 5`,
 `my-camera aim obsbot sharpness=75 white-balance=auto`. A camera keeps a setting until the next one; size and `rotate` are for
-that picture only, the config or a preset keeps them.
+that picture only, the config or a preset keeps them; `live` comes back in its last size.
 
 **How good a picture is** says `quality`, measured by ffmpeg in the middle of the picture, half as wide and half as high,
 over eight pictures; nothing is kept:
@@ -298,7 +298,9 @@ over the picture. A line at its foot says how all is set now, the key of each ye
 | `h` | show these keys, in the order of the alphabet, or take them away: only those this camera has a use for. One that does nothing now is grey, and says when it does |
 | `q` | close the window; a film still running is ended and kept |
 
-The window opens where it last stood, and as large, for each camera; where that screen is gone, macOS places it.
+The window opens where it last stood, and as large, for each camera; where that screen is gone, macOS places it. The picture
+comes in the size it last had there, be it from `S`, `:`, a preset or the command line, unless `live` is given another one,
+or a preset with one. `still` and `film` go by the config, and so does `live` again once its size was chosen.
 
 A setting stays in the camera until it is changed again, for `film`, `still` and other programs too. While `m`
 films, the film can be looked at as `.part.ts`.

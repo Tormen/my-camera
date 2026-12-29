@@ -20,7 +20,7 @@ from typing import Final
 
 from live_view import Row, View
 from live_window import ESC, Window
-from my_camera import (LABEL, OPPOSITE, OUT, SCRIPT_NAME, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, asked_for,
+from my_camera import (LABEL, OPPOSITE, OUT, SCRIPT_NAME, Axis, Camera, Config, Control, Err, Pose, Preset, Range, Recording, Setting, Then, as_left, asked_for,
                        check_aim, check_label, go_to, number, pose_from, program, reset, run_tool, save_view, to_hold, turned, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
@@ -178,9 +178,9 @@ class Steering:
     """What the keys do to one camera and to its picture in WINDOW, within `with`. While it turns, VIEW goes on being
     up to date. A film still running at the end is ended and kept."""
 
-    def __init__(self, fd: int | None, config: Config, camera: Camera, ranges: Mapping[Axis, Range], view: View, window: Window,
+    def __init__(self, fd: int | None, config: Config, state: Path, camera: Camera, ranges: Mapping[Axis, Range], view: View, window: Window,
                  rec: Recording) -> None:
-        self._keys, self._config, self._camera, self._ranges = Keys(fd, window), config, camera, ranges
+        self._keys, self._config, self._state, self._camera, self._ranges = Keys(fd, window), config, state, camera, ranges
         self._view, self._window, self._rec = view, window, rec
         self._last = min(9, camera.presets.ROOM[-1]) if camera.presets.ROOM else 9      # the last number a key can mean
         self._digit = re.compile(f"[1-{self._last}]")
@@ -309,7 +309,7 @@ class Steering:
             return camera.picture.absent()
         cameras = with_plugged(self._config).cameras
         with concurrent.futures.ThreadPoolExecutor() as pool:       # one in the network may take its time
-            found = [camera for camera, why in zip(cameras, pool.map(absent, cameras)) if why is None]
+            found = [as_left(self._state, camera) for camera, why in zip(cameras, pool.map(absent, cameras)) if why is None]
         names = [camera.name for camera in found]
         if names in ([], [self._camera.name]):
             self._say("no other camera is there")
