@@ -144,6 +144,8 @@ Not tried: nothing listens on its port here yet.
   to each side), as the view then moves along the long side of its sensor. Against it: sent by angle, its
   tilt still ends at -59.
 - Zoom 33 of 100, at 1920x1440, showed the print on a disc about twice as large, with more detail.
+- Zoom 100, at 3840x2160, is the middle quarter of the picture's width and height, 4 times as large (measured 2026-12-29).
+  It shows hardly more than the same part of the whole picture enlarged; there is no command that moves that part about.
 - By hand in OBSBOT Center it went to tilt -93.6, which the program then refused to store.
 
 ### 2026-12-23 01:58  #FROM:/Applications/OBSBOT_Center.app 2.0.18 (the texts in its program, its settings files)

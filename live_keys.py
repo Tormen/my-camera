@@ -24,6 +24,9 @@ from my_camera import (LABEL, OPPOSITE, OUT, SCRIPT_NAME, Axis, Camera, Config, 
                        check_aim, check_label, go_to, number, pose_from, program, reset, run_tool, save_view, to_hold, turned, with_plugged)
 
 STEP: Final = 2             # degrees a press turns it; one held down is many
+SHIFT: Final = "shift "     # before the edge a cursor key is for: it was pressed with Shift
+LARGEST: Final = 4          # times the window enlarges the picture at most: a 4K one is coarse from there on
+PASSES: Final = 0.15        # of what the window shows, how far a press with Shift moves in the enlarged picture
 CURSOR: Final = {"A": "top", "B": "bottom", "C": "right", "D": "left"}      # ESC [ A, or ESC O A: the edge it is for
 ARROWS: Final = "\u2190\u2191\u2193\u2192"      # the cursor keys, as they are shown
 UPRIGHT: Final[Mapping[Axis, str]] = {"pan": "right", "tilt": "top"}        # a camera whose config names no edge
@@ -83,10 +86,11 @@ class Keys:
         if typed.endswith(ESC):             # Esc, or a cursor key of which the rest is on its way
             typed += self._read(0.05)
         for key in KEY.finditer(typed):
-            self._waiting.append(key[0] if len(key[0]) == 1 else CURSOR.get(key[1], ""))
+            edge = CURSOR.get(key[1], "") if len(key[0]) > 1 else ""
+            self._waiting.append(key[0] if len(key[0]) == 1 else f"{SHIFT}{edge}" if edge and key[0].endswith(f";2{key[1]}") else edge)
 
     def pressed(self, wait: float, *, held: bool = True) -> str:
-        """The next key: its letter, or for a cursor key the edge it is for; "": none, or one there is no use
+        """The next key: its letter, or for a cursor key the edge it is for, after SHIFT with that; "": none, or one there is no use
         for. With HELD, a key held down comes faster than a camera turns: of a row of cursor keys, or of + and -,
         only the last counts, so that the camera stops when the key is let go."""
         self._fill(wait)
@@ -200,6 +204,8 @@ class Steering:
         self._settings: list[Setting] = []
         self._chosen = 0                    # of the settings, the one + and - change
         self._quarters = 0                  # the picture is shown turned by
+        self._times = 1                     # ...and enlarged, in the window alone,
+        self._middle = (0.5, 0.5)           # with this place of it in the middle: from its left and its top
         self._film: Path | None = None      # under way
         self._offered: list[Camera] = []    # the cameras to choose from, while they are shown
         self._marked = 0                    # of them
@@ -237,7 +243,7 @@ class Steering:
     def _show_settings(self) -> None:
         """What can be changed, as it stands now, and which of it + and - change."""
         self._settings = self._camera.control.settings() if self._camera.control else []
-        self._view.set(asked="", size=self._size(), settings=[
+        self._view.set(asked="", size=self._size() + (f"  shown {self._times}x" if self._times > 1 else ""), settings=[
             *(Row(CHOOSES[setting.name], setting.name, setting.now, setting is self._now(), once(setting)) for setting in self._settings),
             *([Row(ARROWS, f"{ARROWS} move")] if self._turns() else []), *([Row("o", "slow-mo", "on" if self._camera.slow_mo else "off")] if self._camera.other else []), Row("r", "rotate", str(self._rotate())), Row("T", "Text off"), Row("h", "help")])
         if self._view.shown.keys:
@@ -257,6 +263,21 @@ class Steering:
     def _size(self) -> str:
         """The size of its picture as the config turns it, and how many come in a second; "": the camera picks."""
         return "@".join(filter(None, (with_name(self._camera.size()), self._camera.picture.about().framerate))) if self._camera.size() else ""
+
+    def _enlarge(self, times: int, across: float, down: float) -> None:
+        """Shows the picture TIMES as large, with the place ACROSS and DOWN in the middle, or as near as there is picture for it."""
+        half = 0.5 / times
+        self._times, self._middle = times, (min(1 - half, max(half, across)), min(1 - half, max(half, down)))
+        self._window.enlarge(times, *self._middle)
+
+    def _pass(self, edge: str) -> None:
+        """Moves in the enlarged picture towards EDGE; the camera stands still."""
+        if self._times == 1:
+            zoomed = any(setting.name == "zoom" and setting.value > setting.low for setting in self._settings)
+            self._say("the camera's own zoom sends no more than this: z and d end it, then Z enlarges here" if zoomed else "all of the picture is shown: Z enlarges it")
+            return
+        far, (across, down) = PASSES / self._times, self._middle
+        self._enlarge(self._times, across + far * ((edge == "right") - (edge == "left")), down + far * ((edge == "bottom") - (edge == "top")))
 
     def _all_keys(self) -> list[Row]:
         """Each key this camera has a use for, with what it does; each setting it has, and how that stands. The signs
@@ -278,7 +299,8 @@ class Steering:
         if self._camera.other:
             fps = self._camera.toggled().picture.about().framerate
             found.append(Row("o", f"slow-mo: {'off' if self._camera.slow_mo else 'on'}, {fps} pictures a second"))
-        found += [Row("r", f"turn the picture: rotate {self._rotate()}"),
+        found.append(Row(f"\u21e7{ARROWS}", "move in the picture", active="" if self._times > 1 else "after Z"))
+        found += [Row("Z", f"enlarge, in this window only: {self._times}x"), Row("r", f"turn the picture: rotate {self._rotate()}"),
                 *([Row("R", "reset: every setting to its default", active="" if any(not setting.usual_now for setting in self._settings if not setting.once) else "once one is changed")] if self._settings else []),
                 Row("m", "end the film" if self._film else "make a film, without sound; m again ends it"),
                 Row("t", "take a picture"), Row("c", "choose another camera"), Row("S", "choose the size of the picture" + (f", now {its}" if (its := self._size()) else "")),
@@ -385,7 +407,8 @@ class Steering:
         if (camera.mode(), camera.rotate) != (self._camera.mode(), self._camera.rotate):
             self.then = Then(camera, to)
         elif to and control:
-            go_to(camera, control, to, clock=self._view)
+            with self._view.working(f"preset {to}" if to.number else "setting the camera"):
+                go_to(camera, control, to, clock=self._view)
 
     def _choose(self, key: str) -> bool:
         """What KEY does while the cameras are shown; False: another one is chosen."""
@@ -413,9 +436,15 @@ class Steering:
             OUT.say(f"  text over the picture: {'on' if self._view.shown.text else 'off, T shows it again'}")
             if self._view.shown.keys:
                 self._view.set(keys=self._all_keys())
+        elif key == "Z":
+            self._enlarge(self._times % LARGEST + 1, *self._middle)
+            self._show_settings()
+        elif key.startswith(SHIFT):
+            self._pass(key.removeprefix(SHIFT))
         elif key == "r":
             self._quarters = (self._quarters + 1) % 4
             self._window.turn(self._quarters)
+            self._enlarge(self._times, 1 - self._middle[1], self._middle[0])        # the same place of it, turned along
             self._view.set(quarters=self._quarters)
             self._show_settings()
             self._say(f"for film and still too: rotate = {self._rotate() or ''}".rstrip() + " in the config" if self._quarters else "as the config has it")
@@ -450,7 +479,8 @@ class Steering:
         file = part.with_name(part.name.replace(".part.ts", ".mp4"))
         under_way = file.with_suffix(".part.mp4")       # by its own name only once it is whole
         try:
-            done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", *TO_ITS_FIRST, "-display_rotation:v:0", f"{-90 * self._quarters}",
+            with self._view.working("finishing the film"):
+                done = run_tool([program("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", *TO_ITS_FIRST, "-display_rotation:v:0", f"{-90 * self._quarters}",
                          "-i", os.fspath(part), "-c", "copy", "-movflags", "+faststart", os.fspath(under_way)], "the film as it came, in an .mp4", limit=None)
             if done.returncode:
                 raise Err("094", f"{self._camera.name}: no .mp4 of the film [{done.returncode}]", 1, *done.stderr.splitlines()[:2], f"as it came: {part}")
@@ -465,7 +495,8 @@ class Steering:
         if key == "s":
             try:
                 if saved := self._ask(ended):
-                    save_view(self._camera, control, *saved, clock=self._view)
+                    with self._view.working(f"saving preset {saved[0]}"):
+                        save_view(self._camera, control, *saved, clock=self._view)
                     self._show_presets()
                     self._say(f"saved: key {saved[0]} recalls it")
                     if saved[2].get("size") and (its := self._camera.presets.get(f"{saved[0]}")):
@@ -479,7 +510,8 @@ class Steering:
             self._recall(key)
         elif key == "R":
             try:
-                reset(self._camera, control)
+                with self._view.working("back to the defaults"):
+                    reset(self._camera, control)
                 self._view.set(said="settings back to their defaults")
             finally:
                 self._show_settings()
@@ -525,7 +557,7 @@ class Steering:
         kept, seen, best, off = KEPT[now.name], dict[float, float](), now.value, inf
         self._say(f"{now.name} by hand: looking for the value the camera had it at")
         try:
-            with self._window.measured(kept.measure) as measure:
+            with self._view.working(f"{now.name} by hand"), self._window.measured(kept.measure) as measure:
                 def look(value: float, late: float) -> float:
                     """The measure at VALUE, once the picture has come to rest there; it may come so LATE after the camera was set."""
                     control.set(now.name, value)

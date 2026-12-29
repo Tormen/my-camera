@@ -10,10 +10,11 @@ import select
 import socket
 import string
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import asdict, replace
-from math import inf
+from math import inf, log2
 from pathlib import Path
 from typing import Final, TextIO, cast
 
@@ -23,9 +24,9 @@ from my_camera import OUT, Err, program, write_atomic
 ESC: Final = "\x1b"
 # mpv's name of a key -> what a terminal's key is called here (live_keys): a cursor key by the edge it is for
 NAMED: Final = {"UP": "top", "DOWN": "bottom", "LEFT": "left", "RIGHT": "right", "ENTER": "\r", "KP_ENTER": "\r", "ESC": ESC,
-                "BS": "\x7f", "KP_ADD": "+", "KP_SUBTRACT": "-", "SPACE": " ", "SHARP": "#", **{f"KP{n}": f"{n}" for n in range(10)}}
+                "Shift+UP": "shift top", "Shift+DOWN": "shift bottom", "Shift+LEFT": "shift left", "Shift+RIGHT": "shift right", "BS": "\x7f", "KP_ADD": "+", "KP_SUBTRACT": "-", "SPACE": " ", "SHARP": "#", **{f"KP{n}": f"{n}" for n in range(10)}}
 PLAIN: Final = string.ascii_letters + string.digits + "+-=_.?,:()[]&@/*\u00e4\u00f6\u00fc\u00c4\u00d6\u00dc\u00df"        # not what mpv takes for a quote
-HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTRACT"}      # go on while they are held down
+HELD: Final = {"UP", "DOWN", "LEFT", "RIGHT", "Shift+UP", "Shift+DOWN", "Shift+LEFT", "Shift+RIGHT", "+", "-", "=", "KP_ADD", "KP_SUBTRACT"}      # go on while they are held down
 CLOSES_IN: Final = 2.0          # seconds a window gets to close
 STARTS_IN: Final = 60.0         # ...and to take what it is told first, which is more than fits while it does not listen yet
 ANSWERS_IN: Final = 6.0         # ...and to do what it is told: a large picture takes a second or two to write
@@ -76,6 +77,7 @@ class Window:
         self._looks_at = 0.0
         self._asked = 0
         self._answers: dict[int, dict[str, object]] = {}    # to what was asked
+        self._telling = threading.Lock()                    # the sign that turns while the camera works has a thread of its own
 
     def __enter__(self) -> Window:
         argv = [self._mpv, "--no-config", "--no-terminal", "--msg-level=all=error", "--profile=low-latency", "--untimed", "--no-cache",
@@ -161,14 +163,14 @@ class Window:
 
     def _tell(self, *command: object, **named: object) -> None:
         """One command to mpv. A window just closed takes none: `closed` says so, and why."""
-        with contextlib.suppress(TimeoutError, ConnectionError):
+        with contextlib.suppress(TimeoutError, ConnectionError), self._telling:
             self._mine.sendall(json.dumps({"command": named or command}).encode() + b"\n")
 
     def _ask(self, *command: object) -> dict[str, object] | None:
         """One command to mpv, waited for: its answer; None: it did not do it."""
         self._asked += 1
         self._answers.clear()
-        with contextlib.suppress(TimeoutError, ConnectionError):
+        with contextlib.suppress(TimeoutError, ConnectionError), self._telling:
             self._mine.sendall(json.dumps({"command": command, "request_id": self._asked}).encode() + b"\n")
         limit = time.monotonic() + ANSWERS_IN
         while self._asked not in self._answers and not self.gone and time.monotonic() < limit:
@@ -177,9 +179,9 @@ class Window:
         answer = self._answers.get(self._asked, {})
         return answer if answer.get("error") == "success" else None
 
-    def write_over(self, ass: str) -> None:
-        """ASS, in the subtitle format of that name, WIDE by HIGH, lies over the picture from now on."""
-        self._tell(name="osd-overlay", id=1, format="ass-events", data=ass, res_x=self.wide, res_y=HIGH)
+    def write_over(self, ass: str, layer: int = 1) -> None:
+        """ASS, in the subtitle format of that name, WIDE by HIGH, lies over the picture from now on, in place of what LAYER held."""
+        self._tell(name="osd-overlay", id=layer, format="ass-events", data=ass, res_x=self.wide, res_y=HIGH)
 
     def turn(self, quarters: int) -> None:
         """Shows the picture turned clockwise by QUARTERS of a full turn."""
@@ -187,6 +189,13 @@ class Window:
         self._tell("set_property", "video-rotate", quarters * 90)
         self._turned = quarters % 2 == 1
         self._looks_at = time.monotonic() + LOOKS_EVERY             # it has its new size by then
+
+    def enlarge(self, times: float, across: float, down: float) -> None:
+        """Shows the picture TIMES as large, as it stands turned, with the place ACROSS from its left and DOWN from its top, 0 to
+        1, in the middle of the window. What is kept of it stays whole."""
+        self._tell("set_property", "video-zoom", log2(times))
+        self._tell("set_property", "video-pan-x", 0.5 - across)
+        self._tell("set_property", "video-pan-y", 0.5 - down)
 
     def keep_still(self, file: Path) -> bool:
         """The picture as it is seen now, without what is written over it, into FILE; whether it is there."""

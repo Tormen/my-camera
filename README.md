@@ -276,9 +276,14 @@ the camera is put up: turn it a little and see which way the view goes.
 **The keys of `live`** are pressed in its window, or on the terminal it was started from; `h` shows them
 over the picture. Its size stands in its top left corner, with the name it is known by and how many pictures come in a second: `4K 2160x3840@30` (`S` changes it). A line at its foot says how all is set now, the key of each yellow; what `+` and `-` change stands on blue, behind `+/-`:
 
+While the camera takes its time -- it turns to a preset, looks for a value, finishes a film -- an hourglass turns in the
+middle of the picture, with what is being done below it; keys pressed meanwhile are answered after it.
+
 | key | what it does |
 |---|---|
-| cursor keys | turn the view that way while they are held; the edges in the config's `pan` and `tilt` say which angle that is: without them it may go the other way |
+| cursor keys | turn the view that way while they are held; the edges in the config's `pan` and `tilt` say which angle that is: without them it may go the other way. |
+| `Z` | enlarge the picture in the window, 2, 3, 4 times, then whole again. The camera takes no part in it and goes on sending the whole picture, which is what `m` and `t` keep. Its own zoom, `z`, sends a part cut out of the middle, with nothing beside it to move to; of a 4K picture `Z` shows about as much |
+| Shift with a cursor key | move in the picture `Z` enlarged; the camera stands still |
 | `1` to `9` | recall that preset, `h` lists each with what it sets: the view, the settings, the size; for one with another size the camera is opened anew, a film under way is ended and kept |
 | `s`, then `1` to `9` | save a preset under that number. Its label is asked: Return for none. Then what it is to set: `a` all, `v` only the view, `p` only the picture, or names as for `save`: `pan tilt`, `all size=3840x2160`; Return: all, or for one that is there what it did. Esc saves nothing. One with a size is shown in it at once |
 | `z` `f` `x` `g` `b` `k` `i` `n` `u` `e` `p` `l` | choose what `+` and `-` change: zoom, focus, exposure, gain, white balance, backlight, brightness, contrast, saturation, hue, sharpness, flicker |

@@ -2060,7 +2060,8 @@ def live_one(config: Config, site: Site, camera: Camera, to: Preset | None, choo
             return None
         leave(config, site.state(), camera)
         if to and turning:
-            go_to(camera, turning, to, "its window was closed again", clock=view)
+            with view.working(f"preset {to}" if to.number else "setting the camera"):
+                go_to(camera, turning, to, "its window was closed again", clock=view)
         OUT.phase = f"while {name} was shown live"
         OUT.say(f"  {name}: live, until its window is closed (q)")
         with Steering(terminal(), config, site.state(), camera, ranges, view, window, rec) as steering:
@@ -2994,7 +2995,7 @@ def warmth():
 def do(told):
     c, data = told["command"], None
     with open(f"{S}/told_mpv", "a") as file: file.write(json.dumps(c) + chr(10))
-    if isinstance(c, dict): put("over", c["data"])
+    if isinstance(c, dict): put({1: "over", 2: "sign"}[c["id"]], c["data"])
     elif c[0] == "keybind": bound[c[1]] = c[2]
     elif c[0] == "observe_property": say(event="property-change", id=c[1], name=c[2], data={"w": 1080, "h": 1440})
     elif c[0] == "screenshot-to-file" and not lens: open(c[1], "w").write("a picture")
@@ -3149,6 +3150,11 @@ class World:
     def presets(self) -> list[str]:
         """What the presets of the camera desk are called."""
         return [str(preset) for preset in OwnPresets(self.state / "presets" / "desk").all()]
+
+    def sign(self) -> str:
+        """What the stand-in window shows while the camera works; "": nothing, or that is over."""
+        file = self.folder / "sign"
+        return file.read_text() if file.exists() else ""
 
     def usb_is(self, state: str) -> None:
         """The stand-in USB camera is as STATE says, from now on."""
@@ -4344,6 +4350,8 @@ def t_keys(w: World, check: Checks) -> None:
             return [key for key in iter(lambda: keys.pressed(0.2), "")]
         check("a cursor key held down is one that counts, what follows it is not lost",
               (seen := pressed("\x1b[A" * 60 + "\x1bOB" + "s1")) == ["bottom", "s", "1"], seen)
+        check("with Shift it is another key, of which each press counts: it goes no further than the picture does",
+              (seen := pressed("\x1b[1;2C" * 3 + "\x1b[1;2A" + "s")) == ["shift right"] * 3 + ["shift top", "s"], seen)
         check("...so is a + held down, and a cursor key after it is another", (seen := pressed("+" * 40 + "\x1b[A-")) == ["+", "top", "-"], seen)
         check("each other key counts as often as it is pressed", (seen := pressed("11q")) == ["1", "1", "q"], seen)
         check("a letter of two bytes is one", (seen := pressed("\u00e9")) == ["\u00e9"], seen)
@@ -4437,6 +4445,73 @@ def ends_films(w: World) -> None:
     write_atomic(w.bin / "ffmpeg", fake.replace("\ncase ", '\ncase " $* " in *" -display_rotation:v:0 "*) exec "$(dirname "$0")/ffmpeg.real" "$@" ;; esac\ncase ', 1), 0o755)
 
 
+def t_live_enlarged(w: World, check: Checks) -> None:
+    """2026-12-29: "is it possible to PAN when zoomed ? maybe with shift + CURSOR ?", and of a first answer that turned the
+    motor: "I mean to PAN of zoomed picture -> camera does NOT move"."""
+    w.conf.write_text(OVER_THE_HOPPER)
+    w.usb_is(usb_state(0, -30))
+    p = w.start("live", "desk")
+    def press(*keys: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", " ".join(keys), 0o644)
+    def shown(*wanted: float) -> bool:
+        """Whether the window was last told to enlarge so many times, with that much of it to the left and above in the middle."""
+        def told() -> dict[str, float]:
+            return {name: float(value) for name, value in re.findall(r'"set_property", "(video-[-a-z]+)", ([-.\de]+)\]', (w.folder / "told_mpv").read_text())}
+        def fits() -> bool:
+            its = told()
+            now = (2 ** its.get("video-zoom", 0), 0.5 - its.get("video-pan-x", 0), 0.5 - its.get("video-pan-y", 0))
+            return all(abs(a - b) < 0.001 for a, b in zip(now, wanted, strict=True))
+        return wait_for(fits, 10)
+    stood = (wait_for(lambda: "elp" in w.over(), 20), w.looks())[1]
+    press("Shift+RIGHT")
+    check("all of it is shown: Shift and a cursor key say what to press first", wait_for(lambda: "Z enlarges it" in w.over(), 20), w.over())
+    press("Z")
+    check("Z enlarges it, the middle stays there, and the corner says so", shown(2, 0.5, 0.5) and wait_for(lambda: "shown 2x" in w.over(), 20), w.over())
+    press("Shift+RIGHT", "Shift+DOWN")
+    check("Shift and a cursor key move in it, to the right and down", shown(2, 0.575, 0.575), (w.folder / "told_mpv").read_text()[-600:])
+    press(*["Shift+RIGHT"] * 9)
+    check("...no further than there is picture", shown(2, 0.75, 0.575), (w.folder / "told_mpv").read_text()[-600:])
+    press("r")
+    check("...and the same place stays in the middle when the picture is turned", shown(2, 0.425, 0.75), (w.folder / "told_mpv").read_text()[-600:])
+    press("Z", "Z", "Z")
+    check("Z goes on to 4 times, then shows the whole again", shown(1, 0.5, 0.5) and wait_for(lambda: "shown" not in w.over(), 20), w.over())
+    check("the camera stood still all the time: \"camera does NOT move\"", w.looks() == stood, (stood, w.looks()))
+    press("z", "+", "Shift+LEFT")
+    check("with the camera's own zoom there is nothing beside it: that is said", wait_for(lambda: "the camera's own zoom" in w.over(), 20), w.over())
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("...without a warning", p.returncode == 0 and not err, (p.returncode, out, err))
+
+
+def t_live_works(w: World, check: Checks) -> None:
+    """2026-12-29, of a preset recalled while live runs: "Can you then please display a clear indication on the picture to
+    indicate that it's currently working (e.g. moving hourglass symbol) ?"."""
+    w.conf.write_text(OVER_THE_HOPPER)
+    w.usb_is(usb_state(0, -30))
+    w.preset("near", Pose(20, -50, 0, "auto"), 2)
+    seen: list[str] = []
+    p = w.start("live", "desk")
+    def press(key: str) -> None:
+        wait_for(lambda: not (w.folder / "press").exists(), 20)
+        write_atomic(w.folder / "press", key, 0o644)
+    def turns() -> bool:
+        """Whether an hourglass was seen in two positions."""
+        if (now := w.sign()) and now not in seen:
+            seen.append(now)
+        return len({its[1] for one in seen if (its := re.search(r"frz(-?[\d.]+)", one))}) > 1
+    check("no hourglass while nothing is done", wait_for(lambda: "elp" in w.over(), 20) and not w.sign(), w.sign())
+    w.usb_is(json.dumps({**w.looks(), "slow": 0.1}))        # its answers take their time, as a turn does
+    press("2")
+    check("a preset recalled: an hourglass turns over the picture, with what is done below it", wait_for(turns, 20)
+          and all("preset 2 near" in one for one in seen), seen[:2])
+    w.usb_is(json.dumps({**w.looks(), "slow": 0}))
+    check("...and goes once the camera is there", wait_for(lambda: not w.sign(), 30) and abs(w.looks()["pan"] - 20) <= 1.5, (w.sign(), w.looks()))
+    press("q")
+    out, err = p.communicate(timeout=60)
+    check("...without a word on it", p.returncode == 0 and not err, (p.returncode, out, err))
+
+
 def t_live_window_keys(w: World, check: Checks) -> None:
     """2026-12-26: "I need keys in the preview to control the camera please "h" shows all available keys. Can the keys also
     work when the preview window is active ?", "a key to change portrait + landscape mode", "keys for all that the osbot
@@ -4469,13 +4544,13 @@ def t_live_window_keys(w: World, check: Checks) -> None:
         f"}}{key}\n" in listed and f"}}{what}" in listed for key, what in (("z", "zoom 0 (0 to 100)"), ("f", "focus auto"), ("n", "contrast 50 (0 to 100)"),
                                                                     ("l", "flicker off"), ("m", "make a film"))) and "next setting" not in listed, listed)
     letters = [line[-1] for line in (listed or "").splitlines() if re.search(r"\}[A-Za-z]$", line)]
-    check("\"please sort keys\": as in the alphabet", letters == list("abBcdefghiklmnopqrRsStTuxz"), (letters, listed))
+    check("\"please sort keys\": as in the alphabet", letters == list("abBcdefghiklmnopqrRsStTuxzZ"), (letters, listed))
     grey = "\\c&HA0A0A0&}"
     check("\"please always show a but then greyed out if inactive (and explain in () behind when its active)\"",
           f"{grey}auto (active for focus, exposure, white balance)" in (listed or "") and f"{grey}a\n" in (listed or ""), listed)
     check("\"same for all other inactive keys of course\"", all(f"{grey}{line}" in (listed or "") for line in (
         "recall a preset (active once s saved one)", "gain 19 (active once exposure is by hand)", "zoom: default (active once changed)")), listed)
-    check("...and only those", (listed or "").count(grey) == 8, ((listed or "").count(grey), listed))
+    check("...and only those", (listed or "").count(grey) == 10, ((listed or "").count(grey), listed))
     press("f")
     check("...and with S among the keys, in place of the corner", "}choose the size of the picture, now 1080p 1080x1920@30" in (listed or "")
           and "}1080p 1080x1920@30" not in (listed or ""), listed)
@@ -4585,7 +4660,7 @@ def t_live_window_keys(w: World, check: Checks) -> None:
     w.how("lens=1")
     p = w.start("live", "nimbie")
     check("a camera that cannot be steered has only the keys of the picture", stands("rotate 0 Text off help") and (press("h"), says("take a picture"))[1]
-          and "move" not in w.over() and "zoom" not in w.over(), w.over())
+          and "move the camera" not in w.over() and "zoom" not in w.over() and "enlarge, in this window" in w.over(), w.over())
     press("t")
     check("a picture the window does not give is said, not claimed", says("nimbie: the window gave no picture"), w.over())
     press("m")
@@ -5979,7 +6054,7 @@ TESTS: Final[tuple[Test, ...]] = (
     t_instar, t_instar_is_not_there, t_instar_live_keys, t_rtsp_real_ffmpeg,
     t_still, t_film_command, t_film_seconds, t_film_ends_early, t_film_turned, t_film_not_arrived, t_film_unsettled,
     t_no_first_picture, t_no_picture_in_time, t_ends_before, t_deaf_ffmpeg, t_film_real_ffmpeg,
-    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_keys_rotated, t_live_window_keys, t_live_late, t_live_slow_window, t_slow_mo, t_quality, t_quality_samples, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
+    t_live, t_live_fails, t_live_foot, t_live_angles, t_keys, t_live_keys, t_live_keys_rotated, t_live_works, t_live_enlarged, t_live_window_keys, t_live_late, t_live_slow_window, t_slow_mo, t_quality, t_quality_samples, t_quality_real_ffmpeg, t_live_choose, t_live_window_place, t_live_place, t_live_terminal, t_live_real_ffmpeg,
     t_shared_beside_live, t_shared_beside_film, t_shared_ends, t_shared_waits, t_shared_real_ffmpeg,
     t_ctrl_c_waiting, t_ctrl_c_filming, t_ctrl_c_live, t_ctrl_c_turning, t_ctrl_c_command, t_ended_by_signal, t_killed, t_live_past_midnight,
     t_list, t_plugged, t_brio_usb2, t_list_together, t_aim, t_asleep, t_aim_words, t_save, t_save_begins_alike, t_presets_hold, t_live_preset_size, t_live_as_left, t_live_left_at_60, t_sizes_and_values, t_reset, t_live_better, t_save_again, t_save_past_its_range, t_bounds,

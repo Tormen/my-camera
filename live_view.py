@@ -3,8 +3,10 @@ at each edge of the picture how far it may still turn that way."""
 
 from __future__ import annotations
 
+import contextlib
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -28,6 +30,9 @@ STEPS: Final = "+/-"                # the keys that change the chosen one, writt
 LETTER: Final = 0.45               # at most how wide a letter is of its height, taken over a line
 GAP: Final = "  "                  # between two settings there
 EDGE: Final = 5                     # what stays free left and right of them
+TURNS: Final = 0.08                 # seconds from one picture of the hourglass to the next,
+FASTER: Final = 9                   # degrees it turns in one, and
+SHOWS: Final = 0.3                  # seconds something takes before it is shown: most keys are done at once
 
 
 def ends(axis: Axis, value: float, can: Range) -> list[tuple[str, str, str, Colour]]:
@@ -143,6 +148,16 @@ def drawn(shown: Shown, wide: int) -> str:
     return "\n".join(found)
 
 
+def hourglass(degrees: float, at: str, wide: int) -> str:
+    """An hourglass turned by DEGREES in the middle of a picture WIDE by HIGH, with what is being done, AT, below it: in ASS."""
+    x, y = wide / 2, HIGH / 2
+    glass = "m 0 0 l 64 0 64 8 58 8 36 48 58 88 64 88 64 96 0 96 0 88 6 88 28 48 6 8 0 8"
+    size = min(24, (wide - 40) / (LETTER * max(1, len(at))))
+    return "\n".join((box(x - 70, y - 70, 140, 140, "000000", "50"),
+                      f"{{\\an5\\pos({x:g},{y:g})\\frz{-degrees:g}\\bord0\\shad0\\1c&H{YELLOW}&\\p1}}{glass}{{\\p0}}",
+                      text(x, y + 78, 8, [at], size=round(size, 1))))
+
+
 def angles(pose: Pose | None, ranges: Mapping[Axis, Range], quarters: int, wide: int) -> list[str]:
     """POSE and what RANGES leaves of it."""
     looks: tuple[tuple[Axis, float | None], ...] = (("pan", pose.pan), ("tilt", pose.tilt)) if pose else ()
@@ -173,6 +188,26 @@ class View:
 
     def set(self, **changed: object) -> None:
         self.shown = replace(self.shown, **changed)     # pyright: ignore[reportArgumentType]  # the fields of Shown, by name
+
+    @contextlib.contextmanager
+    def working(self, at: str) -> Generator[None]:
+        """While this lasts an hourglass turns over the picture, with what the camera is AT: it takes seconds, and no key
+        is answered before it is done. It turns in a thread, as nothing else goes on while the camera is asked."""
+        done, began = threading.Event(), time.monotonic()
+
+        def turn() -> None:
+            wait = SHOWS
+            while not done.wait(wait):
+                wait = TURNS
+                self._window.write_over(hourglass((time.monotonic() - began) / TURNS * FASTER % 360, at, self._window.wide), layer=2)
+        turning = threading.Thread(target=turn, daemon=True)
+        turning.start()
+        try:
+            yield
+        finally:
+            done.set()
+            turning.join()
+            self._window.write_over("", layer=2)
 
     def monotonic(self) -> float:
         return time.monotonic()
