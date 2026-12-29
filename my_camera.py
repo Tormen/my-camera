@@ -51,8 +51,8 @@ if TYPE_CHECKING:
     from quality import Quality, Tried
 
 SCRIPT_NAME: Final = "my-camera"
-SCRIPT_VERSION: Final = "v0.22"
-SCRIPT_COMMIT: Final = "b8c0786388"               # stamped at a release
+SCRIPT_VERSION: Final = "v0.23"
+SCRIPT_COMMIT: Final = "129127bfe0"               # stamped at a release
 HERE: Final = Path(__file__).resolve().parent
 _launcher = ""                          # the file that was started (entry)
 _site_conf = Path("/LINKS/default/site.conf")   # the ONE site path in this tool (tests: their own)
